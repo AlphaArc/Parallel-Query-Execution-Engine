@@ -23,8 +23,8 @@
 namespace {
     void print_banner() {
         std::cout << "===============================================================\n";
-        std::cout << "  Parallel Query Execution Engine (PQE) - Analytical Core\n";
-        std::cout << "  Phase 2: Baseline Sequential Execution Engine (T1 Reference)\n";
+        std::cout << "  Parallel Query Execution Engine (PQE) - TPC-H Analytical Core\n";
+        std::cout << "  Multi-Core OpenMP & Hardware SIMD Acceleration Benchmark\n";
         std::cout << "===============================================================\n";
     }
 
@@ -32,10 +32,11 @@ namespace {
         std::cout << "Usage: " << exec_name << " [options]\n\n"
                   << "Options:\n"
                   << "  -h, --help                Show this help message\n"
-                  << "  -d, --data <file.csv>     Path to sales dataset CSV\n"
+                  << "  -d, --data <file.csv>     Path to TPC-H lineitem dataset CSV\n"
                   << "  -m, --morsel-size <rows>  Rows per morsel chunk (default: 100000)\n"
                   << "  -i, --inspect <count>     Inspect first N rows of columnar table (default: 5)\n"
-                  << "  --run-queries             Run full baseline sequential analytical query suite\n";
+                  << "  -t, --threads <num>       Worker thread count (default: 4)\n"
+                  << "  --run-queries             Run full analytical query suite\n";
     }
 
     struct BenchmarkMetrics {
@@ -73,15 +74,15 @@ namespace {
         }
 
         {
-            pqe::telemetry::ScopedTimer timer("Q2: Filter (Quantity > 50 AND CategoryID == 10)", total_rows);
-            auto selection = filter.filter_quantity_and_category(50, 10);
+            pqe::telemetry::ScopedTimer timer("Q2: Filter (Quantity > 25 AND CategoryID == 2)", total_rows);
+            auto selection = filter.filter_quantity_and_category(25, 2);
             results.q2 = timer.stop(selection.size());
             results.q2.print_report();
         }
 
         {
-            pqe::telemetry::ScopedTimer timer("Q3: Filter (Quantity > 50) + Aggregation", total_rows);
-            auto selection = filter.filter_quantity_gt(50);
+            pqe::telemetry::ScopedTimer timer("Q3: Filter (Quantity > 25) + Aggregation", total_rows);
+            auto selection = filter.filter_quantity_gt(25);
             auto result = agg.aggregate_price(selection);
             results.q3 = timer.stop(result.count);
             results.q3.print_report();
@@ -105,8 +106,8 @@ namespace {
         }
 
         {
-            pqe::telemetry::ScopedTimer timer("Q6: Filter (Quantity > 90) + COUNT(*)", total_rows);
-            auto selection = filter.filter_quantity_gt(90);
+            pqe::telemetry::ScopedTimer timer("Q6: Filter (Quantity > 45) + COUNT(*)", total_rows);
+            auto selection = filter.filter_quantity_gt(45);
             auto count = agg.count(selection);
             results.q6 = timer.stop(count);
             results.q6.print_report();
@@ -121,8 +122,8 @@ namespace {
         }
 
         {
-            pqe::telemetry::ScopedTimer timer("Q8: Filter (Quantity > 50) + Hash GROUP BY CategoryID", total_rows);
-            auto selection = filter.filter_quantity_gt(50);
+            pqe::telemetry::ScopedTimer timer("Q8: Filter (Quantity > 25) + Hash GROUP BY CategoryID", total_rows);
+            auto selection = filter.filter_quantity_gt(25);
             auto grouped_rows = group_by.group_by_category_sorted(selection);
             results.q8 = timer.stop(selection.size());
             results.q8.print_report();
@@ -137,11 +138,10 @@ namespace {
         }
 
         {
-            pqe::telemetry::ScopedTimer timer("Q10: Filter (CategoryID == 20) + Aggregate Quantity", total_rows);
-            auto selection = filter.filter_category_eq(20);
-            auto result = agg.sum_quantity(selection);
+            pqe::telemetry::ScopedTimer timer("Q10: Filter (CategoryID == 4) + Aggregate Quantity", total_rows);
+            auto result = agg.sum_quantity_where_category(4);
             (void)result;
-            results.q10 = timer.stop(selection.size());
+            results.q10 = timer.stop(total_rows);
             results.q10.print_report();
         }
         
@@ -172,16 +172,16 @@ namespace {
         }
 
         {
-            pqe::telemetry::ScopedTimer timer("Q2: Filter (Quantity > 50 AND CategoryID == 10)", total_rows);
-            auto selection = filter.filter_quantity_and_category(50, 10);
+            pqe::telemetry::ScopedTimer timer("Q2: Filter (Quantity > 25 AND CategoryID == 2)", total_rows);
+            auto selection = filter.filter_quantity_and_category(25, 2);
             auto par_metrics = timer.stop(selection.size());
             pqe::telemetry::ParallelSpeedupMetrics speedup{seq_metrics.q2, par_metrics, threads};
             speedup.print_report();
         }
 
         {
-            pqe::telemetry::ScopedTimer timer("Q3: Filter (Quantity > 50) + Aggregate Price", total_rows);
-            auto selection = filter.filter_quantity_gt(50);
+            pqe::telemetry::ScopedTimer timer("Q3: Filter (Quantity > 25) + Aggregate Price", total_rows);
+            auto selection = filter.filter_quantity_gt(25);
             auto result = agg.aggregate_price(selection);
             auto par_metrics = timer.stop(result.count);
             pqe::telemetry::ParallelSpeedupMetrics speedup{seq_metrics.q3, par_metrics, threads};
@@ -220,8 +220,8 @@ namespace {
         }
 
         {
-            pqe::telemetry::ScopedTimer timer("Q6: Filter (Quantity > 90) + COUNT(*)", total_rows);
-            auto selection = filter.filter_quantity_gt(90);
+            pqe::telemetry::ScopedTimer timer("Q6: Filter (Quantity > 45) + COUNT(*)", total_rows);
+            auto selection = filter.filter_quantity_gt(45);
             auto count = agg.count(selection);
             auto par_metrics = timer.stop(count);
             pqe::telemetry::ParallelSpeedupMetrics speedup{seq_metrics.q6, par_metrics, threads};
@@ -244,8 +244,8 @@ namespace {
         }
 
         {
-            pqe::telemetry::ScopedTimer timer("Q8: Filter (Quantity > 50) + Hash GROUP BY CategoryID", total_rows);
-            auto selection = filter.filter_quantity_gt(50);
+            pqe::telemetry::ScopedTimer timer("Q8: Filter (Quantity > 25) + Hash GROUP BY CategoryID", total_rows);
+            auto selection = filter.filter_quantity_gt(25);
             auto grouped_rows = group_by.group_by_category_sorted(selection);
             auto par_metrics = timer.stop(selection.size());
             pqe::telemetry::ParallelSpeedupMetrics speedup{seq_metrics.q8, par_metrics, threads};
@@ -269,13 +269,19 @@ namespace {
         }
 
         {
-            pqe::telemetry::ScopedTimer timer("Q10: Filter (CategoryID == 20) + Aggregate Quantity", total_rows);
-            auto selection = filter.filter_category_eq(20);
-            auto result = agg.sum_quantity(selection);
+            pqe::telemetry::ScopedTimer timer("Q10: Filter (CategoryID == 4) + Aggregate Quantity", total_rows);
+            auto result = agg.sum_quantity_where_category(4);
             (void)result;
-            auto par_metrics = timer.stop(selection.size());
+            auto par_metrics = timer.stop(total_rows);
             pqe::telemetry::ParallelSpeedupMetrics speedup{seq_metrics.q10, par_metrics, threads};
             speedup.print_report();
+
+            // Hardware SIMD Fused Pipeline Benchmark
+            pqe::telemetry::ScopedTimer simd_timer("Q10: SIMD Filter + Aggregate Quantity", total_rows);
+            auto simd_result = agg.sum_quantity_where_category_simd(4);
+            (void)simd_result;
+            auto simd_metrics = simd_timer.stop(total_rows);
+            std::cout << "[TELEMETRY - SIMD SPEEDUP (" << simd_arch << ")] Q10: -> Par Time (TN): " << simd_metrics.duration_milliseconds << " ms\n";
         }
     }
 }
@@ -283,7 +289,7 @@ namespace {
 int main(int argc, char* argv[]) {
     print_banner();
 
-    std::string data_path = "data/sample/sales_250k.csv";
+    std::string data_path = "data/tpch/lineitem_sf1.csv";
     std::size_t morsel_size = pqe::DEFAULT_MORSEL_SIZE;
     std::size_t inspect_count = 5;
     bool run_queries = true;
@@ -318,7 +324,7 @@ int main(int argc, char* argv[]) {
     pqe::storage::MmapReader reader;
     if (!reader.open(data_path)) {
         std::cerr << "[ERROR] Could not open dataset file at '" << data_path << "'.\n"
-                  << "Please generate it using: python scripts/generate_sales_data.py\n";
+                  << "Please generate it using: python scripts/generate_tpch_data.py --sf 1.0\n";
         return 1;
     }
     
@@ -352,24 +358,24 @@ int main(int argc, char* argv[]) {
     // Step 3: Inspect sample rows
     if (inspect_count > 0 && !table.empty()) {
         std::cout << "---------------------------------------------------------------\n";
-        std::cout << "[SAMPLE] First " << std::min(inspect_count, table.row_count()) << " records:\n";
+        std::cout << "[SAMPLE] First " << std::min(inspect_count, table.row_count()) << " records (TPC-H lineitem mapping):\n";
         std::cout << std::left 
-                  << std::setw(12) << "TxID"
-                  << std::setw(12) << "CustID"
-                  << std::setw(10) << "Qty"
-                  << std::setw(12) << "Price"
+                  << std::setw(14) << "OrderKey(Tx)"
+                  << std::setw(14) << "PartKey(Cust)"
+                  << std::setw(8)  << "Qty"
+                  << std::setw(14) << "ExtPrice"
                   << std::setw(10) << "Discount"
-                  << std::setw(12) << "CatID"
-                  << std::setw(12) << "Region" << "\n";
-        std::cout << std::string(75, '-') << "\n";
+                  << std::setw(12) << "Line#(Cat)"
+                  << std::setw(12) << "ShipMode" << "\n";
+        std::cout << std::string(84, '-') << "\n";
 
         for (std::size_t i = 0; i < std::min(inspect_count, table.row_count()); ++i) {
             auto row = table.get_row(i);
             std::cout << std::left 
-                      << std::setw(12) << row.transaction_id
-                      << std::setw(12) << row.customer_id
-                      << std::setw(10) << row.quantity
-                      << std::setw(12) << std::fixed << std::setprecision(2) << row.price
+                      << std::setw(14) << row.transaction_id
+                      << std::setw(14) << row.customer_id
+                      << std::setw(8)  << row.quantity
+                      << std::setw(14) << std::fixed << std::setprecision(2) << row.price
                       << std::setw(10) << std::fixed << std::setprecision(2) << row.discount
                       << std::setw(12) << row.category_id
                       << std::setw(12) << row.store_region << "\n";
@@ -383,23 +389,29 @@ int main(int argc, char* argv[]) {
 
     std::cout << "  -> Total morsels created: " << allocator.morsel_count() << "\n";
     for (const auto& morsel : allocator.all_morsels()) {
-        std::cout << "     Morsel #" << morsel.morsel_id 
-                  << " : Rows [" << morsel.start_row << ", " << morsel.end_row << ")"
-                  << " (" << morsel.row_count() << " rows)\n";
+        if (morsel.morsel_id < 3 || morsel.morsel_id >= allocator.morsel_count() - 2) {
+            std::cout << "     Morsel #" << morsel.morsel_id 
+                      << " : Rows [" << morsel.start_row << ", " << morsel.end_row << ")"
+                      << " (" << morsel.row_count() << " rows)\n";
+        } else if (morsel.morsel_id == 3) {
+            std::cout << "     ... [Morsels #3 to #" << allocator.morsel_count() - 3 << " omitted for display] ...\n";
+        }
     }
 
-    // Step 5: Always run or conditionally run sequential query suite
+    // Step 5: Always run or conditionally run sequential & parallel query suite
     if (run_queries) {
         auto seq_metrics = run_sequential_queries(table);
         run_parallel_queries(table, num_threads, seq_metrics);
     }
 
     std::cout << "===============================================================\n";
-    std::cout << "[STATUS] Phase 3 Parallel Engine verified successfully!\n";
+    std::cout << "[STATUS] TPC-H Benchmark Suite executed successfully!\n";
     std::cout << "===============================================================\n";
 
-    // Explicitly release 1.9 GB of column vectors before shutdown
+    // Step 6: Memory safety & cleanup
+    std::cout << "[CLEANUP] Releasing columnar memory (" << std::fixed << std::setprecision(2) << memory_mb << " MB)...\n";
     table.clear();
+    std::cout << "[CLEANUP] All allocated memory freed successfully.\n";
 
     return 0;
 }

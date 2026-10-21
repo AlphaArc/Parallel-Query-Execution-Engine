@@ -8,36 +8,30 @@
 #include <immintrin.h>
 
 namespace {
-    inline float hsum_ps(__m256 v) {
-        __m128 vlow = _mm256_castps256_ps128(v);
-        __m128 vhigh = _mm256_extractf128_ps(v, 1);
-        vlow = _mm_add_ps(vlow, vhigh);
-        __m128 shuf = _mm_movehdup_ps(vlow);
-        __m128 sums = _mm_add_ps(vlow, shuf);
-        shuf = _mm_movehl_ps(shuf, sums);
-        sums = _mm_add_ss(sums, shuf);
-        return _mm_cvtss_f32(sums);
+    __attribute__((always_inline)) inline float hsum_ps(const __m256& v) {
+        float buf[8];
+        _mm256_storeu_ps(buf, v);
+        return buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5] + buf[6] + buf[7];
     }
     
-    inline float hmin_ps(__m256 v) {
-        __m128 vlow = _mm256_castps256_ps128(v);
-        __m128 vhigh = _mm256_extractf128_ps(v, 1);
-        vlow = _mm_min_ps(vlow, vhigh);
-        __m128 shuf = _mm_movehdup_ps(vlow);
-        __m128 mins = _mm_min_ps(vlow, shuf);
-        shuf = _mm_movehl_ps(shuf, mins);
-        mins = _mm_min_ss(mins, shuf);
-        return _mm_cvtss_f32(mins);
+    __attribute__((always_inline)) inline float hmin_ps(const __m256& v) {
+        float buf[8];
+        _mm256_storeu_ps(buf, v);
+        float m = buf[0];
+        for (int k = 1; k < 8; ++k) {
+            if (buf[k] < m) m = buf[k];
+        }
+        return m;
     }
 
-    inline float hmax_ps(__m256 v) {
-        __m128 vlow = _mm256_castps256_ps128(v);
-        __m128 vhigh = _mm256_extractf128_ps(v, 1);
-        vlow = _mm_max_ps(vlow, vhigh);
-        __m128 shuf = _mm_movehdup_ps(vlow);
-        __m128 maxs = _mm_max_ps(vlow, shuf);
-        shuf = _mm_movehl_ps(shuf, maxs);
-        return _mm_cvtss_f32(maxs);
+    __attribute__((always_inline)) inline float hmax_ps(const __m256& v) {
+        float buf[8];
+        _mm256_storeu_ps(buf, v);
+        float m = buf[0];
+        for (int k = 1; k < 8; ++k) {
+            if (buf[k] > m) m = buf[k];
+        }
+        return m;
     }
 }
 #elif defined(__ARM_NEON)
@@ -143,6 +137,76 @@ namespace pqe::execution::parallel {
             global_sum.add(local_sum);
         }
         return global_sum.load();
+    }
+
+    
+    std::int64_t OmpAggregator::sum_quantity_where_category(std::int32_t target_category) const noexcept {
+        const auto cats = table_.category_ids();
+        const auto qty = table_.quantities();
+        storage::MorselAllocator allocator(table_.row_count(), pqe::DEFAULT_MORSEL_SIZE);
+        concurrency::AtomicAccumulator<std::int64_t> global_sum(0);
+
+        #pragma omp parallel
+        {
+            std::int64_t local_sum = 0;
+            while (auto morsel_opt = allocator.get_next_morsel()) {
+                const auto& morsel = *morsel_opt;
+                for (row_id_t r = morsel.start_row; r < morsel.end_row; ++r) {
+                    if (cats[r] == target_category) {
+                        local_sum += qty[r];
+                    }
+                }
+            }
+            global_sum.add(local_sum);
+        }
+        return global_sum.load();
+    }
+
+    std::int64_t OmpAggregator::sum_quantity_where_category_simd(std::int32_t target_category) const noexcept {
+#ifdef __AVX2__
+        const auto cats = table_.category_ids();
+        const auto qty = table_.quantities();
+        storage::MorselAllocator allocator(table_.row_count(), pqe::DEFAULT_MORSEL_SIZE);
+        concurrency::AtomicAccumulator<std::int64_t> global_sum(0);
+
+        #pragma omp parallel
+        {
+            std::int64_t local_sum = 0;
+            const __m256i v_target = _mm256_set1_epi32(target_category);
+
+            while (auto morsel_opt = allocator.get_next_morsel()) {
+                const auto& morsel = *morsel_opt;
+                row_id_t r = morsel.start_row;
+
+                __m256i v_acc = _mm256_setzero_si256();
+
+                for (; r + 8 <= morsel.end_row; r += 8) {
+                    __m256i v_c = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&cats[r]));
+                    __m256i v_q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&qty[r]));
+                    __m256i v_mask = _mm256_cmpeq_epi32(v_c, v_target);
+                    __m256i v_match_q = _mm256_and_si256(v_q, v_mask);
+                    v_acc = _mm256_add_epi32(v_acc, v_match_q);
+                }
+
+                // Horizontal reduction of v_acc into local_sum using unaligned store
+                std::int32_t buf[8];
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(buf), v_acc);
+                for (int k = 0; k < 8; ++k) {
+                    local_sum += buf[k];
+                }
+
+                for (; r < morsel.end_row; ++r) {
+                    if (cats[r] == target_category) {
+                        local_sum += qty[r];
+                    }
+                }
+            }
+            global_sum.add(local_sum);
+        }
+        return global_sum.load();
+#else
+        return sum_quantity_where_category(target_category);
+#endif
     }
 
     ScalarAggregateResult OmpAggregator::aggregate_price() const noexcept {

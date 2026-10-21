@@ -1,12 +1,35 @@
 #include "pqe/layer3_execution/parallel/omp_group_by.hpp"
 #include "pqe/layer1_storage/morsel_allocator.hpp"
 
-#include "pqe/layer4_concurrency/concurrent_hash_map.hpp"
-
 #include <omp.h>
 #include <algorithm>
+#include <limits>
+#include <array>
 
 namespace pqe::execution::parallel {
+
+    namespace {
+        // Cache-line aligned direct array slot for ultra-fast L1 cache aggregation
+        struct alignas(64) FastGroupSlot {
+            std::size_t count{0};
+            std::int64_t sum_quantity{0};
+            double sum_price{0.0};
+            double min_price{std::numeric_limits<double>::infinity()};
+            double max_price{-std::numeric_limits<double>::infinity()};
+            bool active{false};
+
+            inline void update(std::int32_t qty, float price) noexcept {
+                count++;
+                sum_quantity += qty;
+                sum_price += static_cast<double>(price);
+                if (static_cast<double>(price) < min_price) min_price = static_cast<double>(price);
+                if (static_cast<double>(price) > max_price) max_price = static_cast<double>(price);
+                active = true;
+            }
+        };
+
+        constexpr std::size_t FAST_SLOT_CAPACITY = 256;
+    }
 
     OmpGroupBy::OmpGroupBy(const storage::ColumnarTable& table) noexcept
         : table_(table) {}
@@ -18,9 +41,9 @@ namespace pqe::execution::parallel {
         
         storage::MorselAllocator allocator(table_.row_count(), pqe::DEFAULT_MORSEL_SIZE);
         
-        // Cardinality-Aware Group By: CategoryID is known to be extremely low cardinality (1-50).
-        // Therefore, we use Thread-Local Maps to completely eliminate lock contention.
-        std::vector<std::unordered_map<std::int32_t, GroupMetrics>> thread_maps;
+        // Direct-Mapped Flat Array Aggregation for Low-to-Medium Cardinality Keys
+        std::vector<std::array<FastGroupSlot, FAST_SLOT_CAPACITY>> thread_slots;
+        std::vector<std::unordered_map<std::int32_t, GroupMetrics>> thread_overflows;
         
         #pragma omp parallel
         {
@@ -29,25 +52,48 @@ namespace pqe::execution::parallel {
             
             #pragma omp single
             {
-                thread_maps.resize(num_threads);
+                thread_slots.resize(num_threads);
+                thread_overflows.resize(num_threads);
             }
             
-            std::unordered_map<std::int32_t, GroupMetrics> local_map;
-            local_map.reserve(64); // Low Cardinality Reservation
+            auto& local_slots = thread_slots[thread_id];
+            auto& local_overflow = thread_overflows[thread_id];
             
             while (auto morsel_opt = allocator.get_next_morsel()) {
                 const auto& morsel = *morsel_opt;
                 for (row_id_t r = morsel.start_row; r < morsel.end_row; ++r) {
-                    local_map[cats[r]].update(qty[r], prices[r]);
+                    std::int32_t c = cats[r];
+                    if (static_cast<std::uint32_t>(c) < FAST_SLOT_CAPACITY) {
+                        local_slots[c].update(qty[r], prices[r]);
+                    } else {
+                        local_overflow[c].update(qty[r], prices[r]);
+                    }
                 }
             }
-            
-            thread_maps[thread_id] = std::move(local_map);
         }
         
-        // Sequential Merge of small low-cardinality thread-local maps (Very Fast)
+        // Merge direct-mapped thread-local arrays (Extremely fast, pure L1 cache hit)
         std::unordered_map<std::int32_t, GroupMetrics> final_map;
-        for (const auto& t_map : thread_maps) {
+        for (std::size_t c = 0; c < FAST_SLOT_CAPACITY; ++c) {
+            bool found = false;
+            GroupMetrics gm{};
+            for (const auto& ts : thread_slots) {
+                if (ts[c].active) {
+                    gm.count += ts[c].count;
+                    gm.sum_quantity += ts[c].sum_quantity;
+                    gm.sum_price += ts[c].sum_price;
+                    if (ts[c].min_price < gm.min_price) gm.min_price = ts[c].min_price;
+                    if (ts[c].max_price > gm.max_price) gm.max_price = ts[c].max_price;
+                    found = true;
+                }
+            }
+            if (found) {
+                final_map[static_cast<std::int32_t>(c)] = gm;
+            }
+        }
+
+        // Merge any overflow keys (if any keys exceeded FAST_SLOT_CAPACITY)
+        for (const auto& t_map : thread_overflows) {
             for (const auto& [cat_id, metrics] : t_map) {
                 auto& gm = final_map[cat_id];
                 gm.count += metrics.count;
@@ -67,7 +113,8 @@ namespace pqe::execution::parallel {
         const auto qty = table_.quantities();
         const auto prices = table_.prices();
         
-        std::vector<std::unordered_map<std::int32_t, GroupMetrics>> thread_maps;
+        std::vector<std::array<FastGroupSlot, FAST_SLOT_CAPACITY>> thread_slots;
+        std::vector<std::unordered_map<std::int32_t, GroupMetrics>> thread_overflows;
         
         #pragma omp parallel
         {
@@ -76,24 +123,47 @@ namespace pqe::execution::parallel {
             
             #pragma omp single
             {
-                thread_maps.resize(num_threads);
+                thread_slots.resize(num_threads);
+                thread_overflows.resize(num_threads);
             }
             
-            std::unordered_map<std::int32_t, GroupMetrics> local_map;
-            local_map.reserve(64); // Low Cardinality Reservation
+            auto& local_slots = thread_slots[thread_id];
+            auto& local_overflow = thread_overflows[thread_id];
             
             #pragma omp for schedule(dynamic, 10000)
             for (std::size_t i = 0; i < selection.size(); ++i) {
                 row_id_t r = selection[i];
-                local_map[cats[r]].update(qty[r], prices[r]);
+                std::int32_t c = cats[r];
+                if (static_cast<std::uint32_t>(c) < FAST_SLOT_CAPACITY) {
+                    local_slots[c].update(qty[r], prices[r]);
+                } else {
+                    local_overflow[c].update(qty[r], prices[r]);
+                }
             }
-            
-            thread_maps[thread_id] = std::move(local_map);
         }
         
-        // Sequential Merge
+        // Merge direct-mapped thread-local arrays
         std::unordered_map<std::int32_t, GroupMetrics> final_map;
-        for (const auto& t_map : thread_maps) {
+        for (std::size_t c = 0; c < FAST_SLOT_CAPACITY; ++c) {
+            bool found = false;
+            GroupMetrics gm{};
+            for (const auto& ts : thread_slots) {
+                if (ts[c].active) {
+                    gm.count += ts[c].count;
+                    gm.sum_quantity += ts[c].sum_quantity;
+                    gm.sum_price += ts[c].sum_price;
+                    if (ts[c].min_price < gm.min_price) gm.min_price = ts[c].min_price;
+                    if (ts[c].max_price > gm.max_price) gm.max_price = ts[c].max_price;
+                    found = true;
+                }
+            }
+            if (found) {
+                final_map[static_cast<std::int32_t>(c)] = gm;
+            }
+        }
+
+        // Merge any overflow keys
+        for (const auto& t_map : thread_overflows) {
             for (const auto& [cat_id, metrics] : t_map) {
                 auto& gm = final_map[cat_id];
                 gm.count += metrics.count;

@@ -169,11 +169,11 @@ cmake --build build --config Release
 
 ### 4. Running the Engine
 
-Execute the query engine with configurable dataset paths, morsel chunk sizes, and inspection flags:
+Execute the query engine with configurable dataset paths, morsel chunk sizes, inspection flags, and thread counts:
 
 ```powershell
-# Run with default 250k rows dataset and 100,000-row morsels
-.\build\bin\pqe_engine.exe --data data/sample/sales_250k.csv --morsel-size 100000 --inspect 5
+# Run with TPC-H SF 1.0 (6 Million rows) on 8 threads
+.\build\bin\pqe_engine.exe --data data/tpch/lineitem_sf1.csv --threads 8 --run-queries
 
 # Display command-line options and usage parameters
 .\build\bin\pqe_engine.exe --help
@@ -192,9 +192,9 @@ Remove-Item -Recurse -Force build
 
 ---
 
-### 6. Cloning & Replicating the Benchmarks
+### 6. Official TPC-H Benchmark Shootout (vs DuckDB)
 
-To clone this repository and replicate the dashboard results, follow these steps:
+The project evaluates analytical query execution against the industry-standard **TPC-H Decision Support Benchmark (`lineitem` table)**:
 
 ```powershell
 # 1. Clone the repository
@@ -205,11 +205,18 @@ cd "Parallel Query Execution Engine"
 cmake -B build -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
 
-# 3. Generate a large scale dataset (e.g. 50 Million rows)
-python scripts/generate_sales_data.py --rows 50000000 --out data/scale/sales_50m.csv
+# 3. Generate official TPC-H Scale Factor 1.0 dataset (~6 Million rows, ~220 MB CSV)
+# (Uses DuckDB's deterministic TPC-H dbgen standard — no custom random scripts required)
+python scripts/generate_tpch_data.py --sf 1.0
 
-# 4. Run the benchmark harness to compare against DuckDB
-python scripts/run_benchmarks_and_report.py --data data/scale/sales_50m.csv --threads 8
+# 4. Run the benchmark shootout across all 10 analytical queries
+python scripts/run_benchmarks_and_report.py --data data/tpch/lineitem_sf1.csv --threads 8
 ```
 
-This will automatically execute all 10 queries on both PQE and DuckDB, and open an HTML dashboard (`benchmark_dashboard.html`) in your browser visualizing the speedup, execution times, and architecture comparisons.
+This automatically executes all 10 queries across:
+- **Baseline Sequential (T1)**
+- **Parallel Multi-Core (TN = 8 Threads)**
+- **Hardware SIMD Vectorization (AVX2)**
+- **DuckDB Baseline**
+
+The harness calculates speedups, hardware cycle expenditures via `__rdtsc()`, verifies zero-leak memory deallocation, and generates an interactive, styled HTML dashboard (`benchmark_dashboard.html`).

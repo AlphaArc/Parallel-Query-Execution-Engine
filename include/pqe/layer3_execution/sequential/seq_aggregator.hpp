@@ -43,6 +43,7 @@ namespace pqe::execution::sequential {
         // SUM on Quantity column
         [[nodiscard]] std::int64_t sum_quantity() const noexcept;
         [[nodiscard]] std::int64_t sum_quantity(const std::vector<row_id_t>& selection) const noexcept;
+        [[nodiscard]] std::int64_t sum_quantity_where_category(std::int32_t target_category) const noexcept;
 
         // Comprehensive single-pass Price aggregation: COUNT, SUM, AVG, MIN, MAX
         [[nodiscard]] ScalarAggregateResult aggregate_price() const noexcept;

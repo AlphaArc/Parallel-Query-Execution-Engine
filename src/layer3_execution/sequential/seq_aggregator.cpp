@@ -51,6 +51,20 @@ namespace pqe::execution::sequential {
         return total;
     }
 
+    
+    std::int64_t SeqAggregator::sum_quantity_where_category(std::int32_t target_category) const noexcept {
+        std::int64_t total = 0;
+        const auto cats = table_.category_ids();
+        const auto qty = table_.quantities();
+        const std::size_t n = qty.size();
+        for (std::size_t i = 0; i < n; ++i) {
+            if (cats[i] == target_category) {
+                total += qty[i];
+            }
+        }
+        return total;
+    }
+
     ScalarAggregateResult SeqAggregator::aggregate_price() const noexcept {
         ScalarAggregateResult res{};
         const auto prices = table_.prices();
