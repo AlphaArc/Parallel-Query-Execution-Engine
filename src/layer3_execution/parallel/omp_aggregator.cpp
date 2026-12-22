@@ -246,8 +246,8 @@ namespace pqe::execution::parallel {
         res.count = total_count.load();
         res.sum = total_sum.load();
         res.avg = (res.count > 0) ? (res.sum / static_cast<double>(res.count)) : 0.0;
-        res.min = global_min.load();
-        res.max = global_max.load();
+        res.min = (res.count > 0) ? global_min.load() : 0.0; // match SeqAggregator on empty input
+        res.max = (res.count > 0) ? global_max.load() : 0.0;
         return res;
     }
 
@@ -285,8 +285,8 @@ namespace pqe::execution::parallel {
         res.count = total_count.load();
         res.sum = total_sum.load();
         res.avg = (res.count > 0) ? (res.sum / static_cast<double>(res.count)) : 0.0;
-        res.min = global_min.load();
-        res.max = global_max.load();
+        res.min = (res.count > 0) ? global_min.load() : 0.0; // match SeqAggregator on empty input
+        res.max = (res.count > 0) ? global_max.load() : 0.0;
         return res;
     }
 
@@ -402,8 +402,8 @@ namespace pqe::execution::parallel {
         res.count = total_count.load();
         res.sum = total_sum.load();
         res.avg = (res.count > 0) ? (res.sum / static_cast<double>(res.count)) : 0.0;
-        res.min = global_min.load();
-        res.max = global_max.load();
+        res.min = (res.count > 0) ? global_min.load() : 0.0; // match SeqAggregator on empty input
+        res.max = (res.count > 0) ? global_max.load() : 0.0;
         return res;
 #elif defined(__ARM_NEON)
         const auto prices = table_.prices();
@@ -462,8 +462,8 @@ namespace pqe::execution::parallel {
         res.count = total_count.load();
         res.sum = total_sum.load();
         res.avg = (res.count > 0) ? (res.sum / static_cast<double>(res.count)) : 0.0;
-        res.min = global_min.load();
-        res.max = global_max.load();
+        res.min = (res.count > 0) ? global_min.load() : 0.0; // match SeqAggregator on empty input
+        res.max = (res.count > 0) ? global_max.load() : 0.0;
         return res;
 #else
         return aggregate_price();
@@ -529,8 +529,8 @@ namespace pqe::execution::parallel {
         res.count = total_count.load();
         res.sum = total_sum.load();
         res.avg = (res.count > 0) ? (res.sum / static_cast<double>(res.count)) : 0.0;
-        res.min = global_min.load();
-        res.max = global_max.load();
+        res.min = (res.count > 0) ? global_min.load() : 0.0; // match SeqAggregator on empty input
+        res.max = (res.count > 0) ? global_max.load() : 0.0;
         return res;
 #elif defined(__ARM_NEON)
         const auto prices = table_.prices();
@@ -594,8 +594,8 @@ namespace pqe::execution::parallel {
         res.count = total_count.load();
         res.sum = total_sum.load();
         res.avg = (res.count > 0) ? (res.sum / static_cast<double>(res.count)) : 0.0;
-        res.min = global_min.load();
-        res.max = global_max.load();
+        res.min = (res.count > 0) ? global_min.load() : 0.0; // match SeqAggregator on empty input
+        res.max = (res.count > 0) ? global_max.load() : 0.0;
         return res;
 #else
         return aggregate_price(selection);
