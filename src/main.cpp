@@ -23,7 +23,24 @@
 #include <vector>
 #include <chrono>
 
+#ifndef PQE_BUILD_TYPE
+#define PQE_BUILD_TYPE "unknown"
+#endif
+
 namespace {
+    // True when the compiler optimised this binary. GCC and Clang define
+    // __OPTIMIZE__ at -O1 and above; for MSVC rely on the CMake build type.
+    constexpr bool optimised_build() {
+#if defined(__OPTIMIZE__)
+        return true;
+#elif defined(_MSC_VER)
+        return std::string_view(PQE_BUILD_TYPE) == "Release" || std::string_view(PQE_BUILD_TYPE) == "RelWithDebInfo"
+            || std::string_view(PQE_BUILD_TYPE) == "MinSizeRel";
+#else
+        return false;
+#endif
+    }
+
     void print_banner() {
         std::cout << "===============================================================\n";
         std::cout << "  Parallel Query Execution Engine (PQE) - TPC-H Analytical Core\n";
@@ -219,6 +236,12 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    std::cout << "[CONFIG] Build Type: " << (std::string_view(PQE_BUILD_TYPE).empty() ? "(none)" : PQE_BUILD_TYPE)
+              << (optimised_build() ? " (optimised)" : " (NOT optimised)") << "\n";
+    if (!optimised_build()) {
+        std::cout << "[WARNING] Unoptimised build: timings are not representative. "
+                     "Rebuild with -DCMAKE_BUILD_TYPE=Release.\n";
+    }
     std::cout << "[CONFIG] Target Dataset: " << data_path << "\n";
     std::cout << "[CONFIG] Morsel Chunk Size: " << morsel_size << " rows\n";
     std::cout << "[CONFIG] Threads: " << num_threads << ", timed runs: " << repeat << " (median), warm-up runs: " << warmup << "\n";

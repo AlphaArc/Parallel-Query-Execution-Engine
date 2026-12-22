@@ -7,6 +7,13 @@ project(
     LANGUAGES CXX
 )
 
+# Benchmarks are only meaningful on optimised code: default single-config
+# generators (Makefiles, Ninja) to Release when no build type is given.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    message(STATUS "No CMAKE_BUILD_TYPE given: defaulting to Release")
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 # Enforce C++20 standard
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -131,6 +138,8 @@ target_include_directories(pqe_engine
 
 target_compile_options(pqe_engine PRIVATE ${PQE_WARNING_FLAGS})
 target_link_libraries(pqe_engine PRIVATE pqe_core pqe_storage)
+# Lets the engine print the build type it was compiled with.
+target_compile_definitions(pqe_engine PRIVATE PQE_BUILD_TYPE="$<CONFIG>")
 
 if(OpenMP_CXX_FOUND)
     target_link_libraries(pqe_engine PRIVATE OpenMP::OpenMP_CXX)
