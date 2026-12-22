@@ -4,57 +4,88 @@
 #include "pqe/layer4_concurrency/atomic_accumulator.hpp"
 
 #include <omp.h>
-#ifdef __AVX2__
+
+#include <algorithm>
+#include <limits>
+
+// SIMD kernels load 8 (AVX2) or 4 (NEON) single-precision values at a time,
+// but every SUM is accumulated in double precision, the same as the scalar and
+// sequential paths. Accumulating in float lanes loses ~7 significant digits on
+// TPC-H-sized sums. NEON double-precision vectors need AArch64.
+#if defined(__AVX2__)
+#define PQE_SIMD_AVX2 1
 #include <immintrin.h>
 
 namespace {
-    __attribute__((always_inline)) inline float hsum_ps(const __m256& v) {
-        float buf[8];
-        _mm256_storeu_ps(buf, v);
-        return buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5] + buf[6] + buf[7];
-    }
-    
-    __attribute__((always_inline)) inline float hmin_ps(const __m256& v) {
-        float buf[8];
-        _mm256_storeu_ps(buf, v);
-        float m = buf[0];
-        for (int k = 1; k < 8; ++k) {
-            if (buf[k] < m) m = buf[k];
-        }
-        return m;
+    // Adds the 8 floats of v to two 4-lane double accumulators.
+    inline void add_ps_as_pd(__m256 v, __m256d& lo, __m256d& hi) noexcept {
+        lo = _mm256_add_pd(lo, _mm256_cvtps_pd(_mm256_castps256_ps128(v)));
+        hi = _mm256_add_pd(hi, _mm256_cvtps_pd(_mm256_extractf128_ps(v, 1)));
     }
 
-    __attribute__((always_inline)) inline float hmax_ps(const __m256& v) {
+    inline double hsum_pd(__m256d lo, __m256d hi) noexcept {
+        double buf[4];
+        _mm256_storeu_pd(buf, _mm256_add_pd(lo, hi));
+        return (buf[0] + buf[1]) + (buf[2] + buf[3]);
+    }
+
+    inline float hmin_ps(__m256 v) noexcept {
         float buf[8];
         _mm256_storeu_ps(buf, v);
-        float m = buf[0];
-        for (int k = 1; k < 8; ++k) {
-            if (buf[k] > m) m = buf[k];
-        }
-        return m;
+        return *std::min_element(buf, buf + 8);
+    }
+
+    inline float hmax_ps(__m256 v) noexcept {
+        float buf[8];
+        _mm256_storeu_ps(buf, v);
+        return *std::max_element(buf, buf + 8);
+    }
+
+    // Accumulates price * (1 - discount) * quantity for 8 rows, computed in
+    // double with the same operation order as the scalar code.
+    inline void add_net_sales(__m256 p, __m256 d, __m256i q, __m256d& lo, __m256d& hi) noexcept {
+        const __m256d ones = _mm256_set1_pd(1.0);
+        const __m256d p_lo = _mm256_cvtps_pd(_mm256_castps256_ps128(p));
+        const __m256d p_hi = _mm256_cvtps_pd(_mm256_extractf128_ps(p, 1));
+        const __m256d d_lo = _mm256_cvtps_pd(_mm256_castps256_ps128(d));
+        const __m256d d_hi = _mm256_cvtps_pd(_mm256_extractf128_ps(d, 1));
+        const __m256d q_lo = _mm256_cvtepi32_pd(_mm256_castsi256_si128(q));
+        const __m256d q_hi = _mm256_cvtepi32_pd(_mm256_extracti128_si256(q, 1));
+        lo = _mm256_add_pd(lo, _mm256_mul_pd(_mm256_mul_pd(p_lo, _mm256_sub_pd(ones, d_lo)), q_lo));
+        hi = _mm256_add_pd(hi, _mm256_mul_pd(_mm256_mul_pd(p_hi, _mm256_sub_pd(ones, d_hi)), q_hi));
     }
 }
-#elif defined(__ARM_NEON)
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+#define PQE_SIMD_NEON 1
 #include <arm_neon.h>
 
 namespace {
-    inline float hsum_ps(float32x4_t v) {
-        return vgetq_lane_f32(v, 0) + vgetq_lane_f32(v, 1) + vgetq_lane_f32(v, 2) + vgetq_lane_f32(v, 3);
+    inline void add_ps_as_pd(float32x4_t v, float64x2_t& lo, float64x2_t& hi) noexcept {
+        lo = vaddq_f64(lo, vcvt_f64_f32(vget_low_f32(v)));
+        hi = vaddq_f64(hi, vcvt_high_f64_f32(v));
     }
-    inline float hmin_ps(float32x4_t v) {
-        float m1 = std::min(vgetq_lane_f32(v, 0), vgetq_lane_f32(v, 1));
-        float m2 = std::min(vgetq_lane_f32(v, 2), vgetq_lane_f32(v, 3));
-        return std::min(m1, m2);
+
+    inline double hsum_pd(float64x2_t lo, float64x2_t hi) noexcept {
+        return vaddvq_f64(vaddq_f64(lo, hi));
     }
-    inline float hmax_ps(float32x4_t v) {
-        float m1 = std::max(vgetq_lane_f32(v, 0), vgetq_lane_f32(v, 1));
-        float m2 = std::max(vgetq_lane_f32(v, 2), vgetq_lane_f32(v, 3));
-        return std::max(m1, m2);
+
+    inline float hmin_ps(float32x4_t v) noexcept { return vminvq_f32(v); }
+    inline float hmax_ps(float32x4_t v) noexcept { return vmaxvq_f32(v); }
+
+    inline void add_net_sales(float32x4_t p, float32x4_t d, int32x4_t q,
+                              float64x2_t& lo, float64x2_t& hi) noexcept {
+        const float64x2_t ones = vdupq_n_f64(1.0);
+        const float64x2_t p_lo = vcvt_f64_f32(vget_low_f32(p));
+        const float64x2_t p_hi = vcvt_high_f64_f32(p);
+        const float64x2_t d_lo = vcvt_f64_f32(vget_low_f32(d));
+        const float64x2_t d_hi = vcvt_high_f64_f32(d);
+        const float64x2_t q_lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(q)));
+        const float64x2_t q_hi = vcvtq_f64_s64(vmovl_high_s32(q));
+        lo = vaddq_f64(lo, vmulq_f64(vmulq_f64(p_lo, vsubq_f64(ones, d_lo)), q_lo));
+        hi = vaddq_f64(hi, vmulq_f64(vmulq_f64(p_hi, vsubq_f64(ones, d_hi)), q_hi));
     }
 }
 #endif
-#include <algorithm>
-#include <limits>
 
 namespace pqe::execution::parallel {
 
@@ -163,7 +194,7 @@ namespace pqe::execution::parallel {
     }
 
     std::int64_t OmpAggregator::sum_quantity_where_category_simd(std::int32_t target_category) const noexcept {
-#ifdef __AVX2__
+#if defined(PQE_SIMD_AVX2)
         const auto cats = table_.category_ids();
         const auto qty = table_.quantities();
         storage::MorselAllocator allocator(table_.row_count(), pqe::DEFAULT_MORSEL_SIZE);
@@ -335,443 +366,191 @@ namespace pqe::execution::parallel {
     // =========================================================================
 
     std::string_view OmpAggregator::get_simd_architecture_name() noexcept {
-#ifdef __AVX2__
+#if defined(PQE_SIMD_AVX2)
         return "AVX2";
-#elif defined(__ARM_NEON)
+#elif defined(PQE_SIMD_NEON)
         return "NEON";
 #else
         return "NONE";
 #endif
     }
 
+#if defined(PQE_SIMD_AVX2) || defined(PQE_SIMD_NEON)
+    namespace {
+#if defined(PQE_SIMD_AVX2)
+        constexpr std::int64_t kLanes = 8;
+        using vf32 = __m256;
+        using vf64 = __m256d;
+        inline vf64 zero_pd() noexcept { return _mm256_setzero_pd(); }
+        inline vf32 splat_ps(float x) noexcept { return _mm256_set1_ps(x); }
+        inline vf32 load_ps(const float* p) noexcept { return _mm256_loadu_ps(p); }
+        inline vf32 min_ps(vf32 a, vf32 b) noexcept { return _mm256_min_ps(a, b); }
+        inline vf32 max_ps(vf32 a, vf32 b) noexcept { return _mm256_max_ps(a, b); }
+        inline vf32 gather_ps(const float* base, const row_id_t* idx) noexcept {
+            const __m256i v_idx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(idx));
+            return _mm256_i32gather_ps(base, v_idx, 4);
+        }
+        inline void net_sales_dense(const float* p, const float* d, const std::int32_t* q,
+                                    vf64& lo, vf64& hi) noexcept {
+            add_net_sales(_mm256_loadu_ps(p), _mm256_loadu_ps(d),
+                          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q)), lo, hi);
+        }
+        inline void net_sales_gather(const float* p, const float* d, const std::int32_t* q,
+                                     const row_id_t* idx, vf64& lo, vf64& hi) noexcept {
+            const __m256i v_idx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(idx));
+            add_net_sales(_mm256_i32gather_ps(p, v_idx, 4), _mm256_i32gather_ps(d, v_idx, 4),
+                          _mm256_i32gather_epi32(q, v_idx, 4), lo, hi);
+        }
+#else
+        constexpr std::int64_t kLanes = 4;
+        using vf32 = float32x4_t;
+        using vf64 = float64x2_t;
+        inline vf64 zero_pd() noexcept { return vdupq_n_f64(0.0); }
+        inline vf32 splat_ps(float x) noexcept { return vdupq_n_f32(x); }
+        inline vf32 load_ps(const float* p) noexcept { return vld1q_f32(p); }
+        inline vf32 min_ps(vf32 a, vf32 b) noexcept { return vminq_f32(a, b); }
+        inline vf32 max_ps(vf32 a, vf32 b) noexcept { return vmaxq_f32(a, b); }
+        inline vf32 gather_ps(const float* base, const row_id_t* idx) noexcept {
+            const float g[4] = {base[idx[0]], base[idx[1]], base[idx[2]], base[idx[3]]};
+            return vld1q_f32(g);
+        }
+        inline void net_sales_dense(const float* p, const float* d, const std::int32_t* q,
+                                    vf64& lo, vf64& hi) noexcept {
+            add_net_sales(vld1q_f32(p), vld1q_f32(d), vld1q_s32(q), lo, hi);
+        }
+        inline void net_sales_gather(const float* p, const float* d, const std::int32_t* q,
+                                     const row_id_t* idx, vf64& lo, vf64& hi) noexcept {
+            const float pg[4] = {p[idx[0]], p[idx[1]], p[idx[2]], p[idx[3]]};
+            const float dg[4] = {d[idx[0]], d[idx[1]], d[idx[2]], d[idx[3]]};
+            const std::int32_t qg[4] = {q[idx[0]], q[idx[1]], q[idx[2]], q[idx[3]]};
+            add_net_sales(vld1q_f32(pg), vld1q_f32(dg), vld1q_s32(qg), lo, hi);
+        }
+#endif
+
+        // COUNT/SUM/MIN/MAX over prices[row(i)] for i in [0, n), where row(i)
+        // is i itself (dense) or selection[i] (gather).
+        ScalarAggregateResult aggregate_price_kernel(const float* prices, const row_id_t* selection,
+                                                     std::size_t n) noexcept {
+            concurrency::AtomicAccumulator<std::size_t> total_count(0);
+            concurrency::AtomicAccumulator<double> total_sum(0.0);
+            concurrency::AtomicAccumulator<double> global_min(std::numeric_limits<double>::infinity());
+            concurrency::AtomicAccumulator<double> global_max(-std::numeric_limits<double>::infinity());
+            const auto n64 = static_cast<std::int64_t>(n);
+
+            #pragma omp parallel
+            {
+                std::size_t local_count = 0;
+                double local_sum = 0.0;
+                double local_min = std::numeric_limits<double>::infinity();
+                double local_max = -std::numeric_limits<double>::infinity();
+                vf64 sum_lo = zero_pd();
+                vf64 sum_hi = zero_pd();
+                vf32 v_min = splat_ps(std::numeric_limits<float>::infinity());
+                vf32 v_max = splat_ps(-std::numeric_limits<float>::infinity());
+
+                #pragma omp for schedule(static)
+                for (std::int64_t i = 0; i < n64; i += kLanes) {
+                    if (i + kLanes <= n64) {
+                        const vf32 v = selection ? gather_ps(prices, selection + i) : load_ps(prices + i);
+                        add_ps_as_pd(v, sum_lo, sum_hi);
+                        v_min = min_ps(v_min, v);
+                        v_max = max_ps(v_max, v);
+                        local_count += kLanes;
+                    } else {
+                        for (std::int64_t j = i; j < n64; ++j) {
+                            const double p = prices[selection ? selection[j] : static_cast<row_id_t>(j)];
+                            local_sum += p;
+                            if (p < local_min) local_min = p;
+                            if (p > local_max) local_max = p;
+                            local_count++;
+                        }
+                    }
+                }
+
+                local_sum += hsum_pd(sum_lo, sum_hi);
+                local_min = std::min(local_min, static_cast<double>(hmin_ps(v_min)));
+                local_max = std::max(local_max, static_cast<double>(hmax_ps(v_max)));
+
+                total_count.add(local_count);
+                total_sum.add(local_sum);
+                global_min.update_min(local_min);
+                global_max.update_max(local_max);
+            }
+
+            ScalarAggregateResult res;
+            res.count = total_count.load();
+            res.sum = total_sum.load();
+            res.avg = (res.count > 0) ? (res.sum / static_cast<double>(res.count)) : 0.0;
+            res.min = (res.count > 0) ? global_min.load() : 0.0; // match SeqAggregator on empty input
+            res.max = (res.count > 0) ? global_max.load() : 0.0;
+            return res;
+        }
+
+        // SUM(price * (1 - discount) * quantity), dense or over a selection.
+        double net_sales_kernel(const float* prices, const float* discounts, const std::int32_t* qty,
+                                const row_id_t* selection, std::size_t n) noexcept {
+            concurrency::AtomicAccumulator<double> global_sum(0.0);
+            const auto n64 = static_cast<std::int64_t>(n);
+
+            #pragma omp parallel
+            {
+                double local_sum = 0.0;
+                vf64 sum_lo = zero_pd();
+                vf64 sum_hi = zero_pd();
+
+                #pragma omp for schedule(static)
+                for (std::int64_t i = 0; i < n64; i += kLanes) {
+                    if (i + kLanes <= n64) {
+                        if (selection) {
+                            net_sales_gather(prices, discounts, qty, selection + i, sum_lo, sum_hi);
+                        } else {
+                            net_sales_dense(prices + i, discounts + i, qty + i, sum_lo, sum_hi);
+                        }
+                    } else {
+                        for (std::int64_t j = i; j < n64; ++j) {
+                            const row_id_t r = selection ? selection[j] : static_cast<row_id_t>(j);
+                            local_sum += static_cast<double>(prices[r]) * (1.0 - static_cast<double>(discounts[r])) * static_cast<double>(qty[r]);
+                        }
+                    }
+                }
+
+                local_sum += hsum_pd(sum_lo, sum_hi);
+                global_sum.add(local_sum);
+            }
+            return global_sum.load();
+        }
+    } // namespace
+#endif
+
     ScalarAggregateResult OmpAggregator::aggregate_price_simd() const noexcept {
-#ifdef __AVX2__
-        const auto prices = table_.prices();
-        const std::size_t total_rows = table_.row_count();
-        
-        concurrency::AtomicAccumulator<std::size_t> total_count(0);
-        concurrency::AtomicAccumulator<double> total_sum(0.0);
-        concurrency::AtomicAccumulator<double> global_min(std::numeric_limits<double>::infinity());
-        concurrency::AtomicAccumulator<double> global_max(-std::numeric_limits<double>::infinity());
-
-        #pragma omp parallel
-        {
-            std::size_t local_count = 0;
-            double local_sum = 0.0;
-            double local_min = std::numeric_limits<double>::infinity();
-            double local_max = -std::numeric_limits<double>::infinity();
-
-            __m256 v_sum = _mm256_setzero_ps();
-            __m256 v_min = _mm256_set1_ps(std::numeric_limits<float>::infinity());
-            __m256 v_max = _mm256_set1_ps(-std::numeric_limits<float>::infinity());
-
-            #pragma omp for schedule(static)
-            for (std::int64_t i = 0; i < static_cast<std::int64_t>(total_rows); i += 8) {
-                if (i + 8 <= static_cast<std::int64_t>(total_rows)) {
-                    __m256 v_prices = _mm256_loadu_ps(&prices[i]);
-                    v_sum = _mm256_add_ps(v_sum, v_prices);
-                    v_min = _mm256_min_ps(v_min, v_prices);
-                    v_max = _mm256_max_ps(v_max, v_prices);
-                    local_count += 8;
-                } else {
-                    for (std::size_t j = i; j < total_rows; ++j) {
-                        float p = prices[j];
-                        local_sum += p;
-                        if (p < local_min) local_min = p;
-                        if (p > local_max) local_max = p;
-                        local_count++;
-                    }
-                }
-            }
-            
-            local_sum += static_cast<double>(hsum_ps(v_sum));
-            
-            float f_min = hmin_ps(v_min);
-            if (f_min < local_min) local_min = static_cast<double>(f_min);
-            
-            float f_max = hmax_ps(v_max);
-            if (f_max > local_max) local_max = static_cast<double>(f_max);
-
-            total_count.add(local_count);
-            total_sum.add(local_sum);
-            global_min.update_min(local_min);
-            global_max.update_max(local_max);
-        }
-
-        ScalarAggregateResult res;
-        res.count = total_count.load();
-        res.sum = total_sum.load();
-        res.avg = (res.count > 0) ? (res.sum / static_cast<double>(res.count)) : 0.0;
-        res.min = (res.count > 0) ? global_min.load() : 0.0; // match SeqAggregator on empty input
-        res.max = (res.count > 0) ? global_max.load() : 0.0;
-        return res;
-#elif defined(__ARM_NEON)
-        const auto prices = table_.prices();
-        const std::size_t total_rows = table_.row_count();
-        
-        concurrency::AtomicAccumulator<std::size_t> total_count(0);
-        concurrency::AtomicAccumulator<double> total_sum(0.0);
-        concurrency::AtomicAccumulator<double> global_min(std::numeric_limits<double>::infinity());
-        concurrency::AtomicAccumulator<double> global_max(-std::numeric_limits<double>::infinity());
-
-        #pragma omp parallel
-        {
-            std::size_t local_count = 0;
-            double local_sum = 0.0;
-            double local_min = std::numeric_limits<double>::infinity();
-            double local_max = -std::numeric_limits<double>::infinity();
-
-            float32x4_t v_sum = vdupq_n_f32(0.0f);
-            float32x4_t v_min = vdupq_n_f32(std::numeric_limits<float>::infinity());
-            float32x4_t v_max = vdupq_n_f32(-std::numeric_limits<float>::infinity());
-
-            #pragma omp for schedule(static)
-            for (std::int64_t i = 0; i < static_cast<std::int64_t>(total_rows); i += 4) {
-                if (i + 4 <= static_cast<std::int64_t>(total_rows)) {
-                    float32x4_t v_prices = vld1q_f32(&prices[i]);
-                    v_sum = vaddq_f32(v_sum, v_prices);
-                    v_min = vminq_f32(v_min, v_prices);
-                    v_max = vmaxq_f32(v_max, v_prices);
-                    local_count += 4;
-                } else {
-                    for (std::size_t j = i; j < total_rows; ++j) {
-                        float p = prices[j];
-                        local_sum += p;
-                        if (p < local_min) local_min = p;
-                        if (p > local_max) local_max = p;
-                        local_count++;
-                    }
-                }
-            }
-            
-            local_sum += static_cast<double>(hsum_ps(v_sum));
-            
-            float f_min = hmin_ps(v_min);
-            if (f_min < local_min) local_min = static_cast<double>(f_min);
-            
-            float f_max = hmax_ps(v_max);
-            if (f_max > local_max) local_max = static_cast<double>(f_max);
-
-            total_count.add(local_count);
-            total_sum.add(local_sum);
-            global_min.update_min(local_min);
-            global_max.update_max(local_max);
-        }
-
-        ScalarAggregateResult res;
-        res.count = total_count.load();
-        res.sum = total_sum.load();
-        res.avg = (res.count > 0) ? (res.sum / static_cast<double>(res.count)) : 0.0;
-        res.min = (res.count > 0) ? global_min.load() : 0.0; // match SeqAggregator on empty input
-        res.max = (res.count > 0) ? global_max.load() : 0.0;
-        return res;
+#if defined(PQE_SIMD_AVX2) || defined(PQE_SIMD_NEON)
+        return aggregate_price_kernel(table_.prices().data(), nullptr, table_.row_count());
 #else
         return aggregate_price();
 #endif
     }
 
     ScalarAggregateResult OmpAggregator::aggregate_price_simd(const std::vector<row_id_t>& selection) const noexcept {
-#ifdef __AVX2__
-        const auto prices = table_.prices();
-        const std::size_t sel_size = selection.size();
-
-        concurrency::AtomicAccumulator<std::size_t> total_count(0);
-        concurrency::AtomicAccumulator<double> total_sum(0.0);
-        concurrency::AtomicAccumulator<double> global_min(std::numeric_limits<double>::infinity());
-        concurrency::AtomicAccumulator<double> global_max(-std::numeric_limits<double>::infinity());
-
-        #pragma omp parallel
-        {
-            std::size_t local_count = 0;
-            double local_sum = 0.0;
-            double local_min = std::numeric_limits<double>::infinity();
-            double local_max = -std::numeric_limits<double>::infinity();
-
-            __m256 v_sum = _mm256_setzero_ps();
-            __m256 v_min = _mm256_set1_ps(std::numeric_limits<float>::infinity());
-            __m256 v_max = _mm256_set1_ps(-std::numeric_limits<float>::infinity());
-
-            #pragma omp for schedule(static)
-            for (std::int64_t i = 0; i < static_cast<std::int64_t>(sel_size); i += 8) {
-                if (i + 8 <= static_cast<std::int64_t>(sel_size)) {
-                    // Gather scattered elements into SIMD vector using VPGATHERDD logic
-                    __m256i v_idx = _mm256_loadu_si256((const __m256i*)&selection[i]);
-                    __m256 v_prices = _mm256_i32gather_ps(&prices[0], v_idx, 4);
-
-                    v_sum = _mm256_add_ps(v_sum, v_prices);
-                    v_min = _mm256_min_ps(v_min, v_prices);
-                    v_max = _mm256_max_ps(v_max, v_prices);
-                    local_count += 8;
-                } else {
-                    for (std::size_t j = i; j < sel_size; ++j) {
-                        float p = prices[selection[j]];
-                        local_sum += p;
-                        if (p < local_min) local_min = p;
-                        if (p > local_max) local_max = p;
-                        local_count++;
-                    }
-                }
-            }
-
-            local_sum += static_cast<double>(hsum_ps(v_sum));
-            float f_min = hmin_ps(v_min);
-            if (f_min < local_min) local_min = static_cast<double>(f_min);
-            float f_max = hmax_ps(v_max);
-            if (f_max > local_max) local_max = static_cast<double>(f_max);
-
-            total_count.add(local_count);
-            total_sum.add(local_sum);
-            global_min.update_min(local_min);
-            global_max.update_max(local_max);
-        }
-
-        ScalarAggregateResult res;
-        res.count = total_count.load();
-        res.sum = total_sum.load();
-        res.avg = (res.count > 0) ? (res.sum / static_cast<double>(res.count)) : 0.0;
-        res.min = (res.count > 0) ? global_min.load() : 0.0; // match SeqAggregator on empty input
-        res.max = (res.count > 0) ? global_max.load() : 0.0;
-        return res;
-#elif defined(__ARM_NEON)
-        const auto prices = table_.prices();
-        const std::size_t sel_size = selection.size();
-
-        concurrency::AtomicAccumulator<std::size_t> total_count(0);
-        concurrency::AtomicAccumulator<double> total_sum(0.0);
-        concurrency::AtomicAccumulator<double> global_min(std::numeric_limits<double>::infinity());
-        concurrency::AtomicAccumulator<double> global_max(-std::numeric_limits<double>::infinity());
-
-        #pragma omp parallel
-        {
-            std::size_t local_count = 0;
-            double local_sum = 0.0;
-            double local_min = std::numeric_limits<double>::infinity();
-            double local_max = -std::numeric_limits<double>::infinity();
-
-            float32x4_t v_sum = vdupq_n_f32(0.0f);
-            float32x4_t v_min = vdupq_n_f32(std::numeric_limits<float>::infinity());
-            float32x4_t v_max = vdupq_n_f32(-std::numeric_limits<float>::infinity());
-
-            #pragma omp for schedule(static)
-            for (std::int64_t i = 0; i < static_cast<std::int64_t>(sel_size); i += 4) {
-                if (i + 4 <= static_cast<std::int64_t>(sel_size)) {
-                    float gather[4] = {
-                        prices[selection[i]],
-                        prices[selection[i+1]],
-                        prices[selection[i+2]],
-                        prices[selection[i+3]]
-                    };
-                    float32x4_t v_prices = vld1q_f32(gather);
-
-                    v_sum = vaddq_f32(v_sum, v_prices);
-                    v_min = vminq_f32(v_min, v_prices);
-                    v_max = vmaxq_f32(v_max, v_prices);
-                    local_count += 4;
-                } else {
-                    for (std::size_t j = i; j < sel_size; ++j) {
-                        float p = prices[selection[j]];
-                        local_sum += p;
-                        if (p < local_min) local_min = p;
-                        if (p > local_max) local_max = p;
-                        local_count++;
-                    }
-                }
-            }
-
-            local_sum += static_cast<double>(hsum_ps(v_sum));
-            float f_min = hmin_ps(v_min);
-            if (f_min < local_min) local_min = static_cast<double>(f_min);
-            float f_max = hmax_ps(v_max);
-            if (f_max > local_max) local_max = static_cast<double>(f_max);
-
-            total_count.add(local_count);
-            total_sum.add(local_sum);
-            global_min.update_min(local_min);
-            global_max.update_max(local_max);
-        }
-
-        ScalarAggregateResult res;
-        res.count = total_count.load();
-        res.sum = total_sum.load();
-        res.avg = (res.count > 0) ? (res.sum / static_cast<double>(res.count)) : 0.0;
-        res.min = (res.count > 0) ? global_min.load() : 0.0; // match SeqAggregator on empty input
-        res.max = (res.count > 0) ? global_max.load() : 0.0;
-        return res;
+#if defined(PQE_SIMD_AVX2) || defined(PQE_SIMD_NEON)
+        return aggregate_price_kernel(table_.prices().data(), selection.data(), selection.size());
 #else
         return aggregate_price(selection);
 #endif
     }
 
     double OmpAggregator::sum_net_sales_simd() const noexcept {
-#ifdef __AVX2__
-        const auto prices = table_.prices();
-        const auto discounts = table_.discounts();
-        const auto qty = table_.quantities();
-        const std::size_t total_rows = table_.row_count();
-        
-        concurrency::AtomicAccumulator<double> global_sum(0.0);
-
-        #pragma omp parallel
-        {
-            double local_sum = 0.0;
-            __m256 v_sum = _mm256_setzero_ps();
-            __m256 v_ones = _mm256_set1_ps(1.0f);
-
-            #pragma omp for schedule(static)
-            for (std::int64_t i = 0; i < static_cast<std::int64_t>(total_rows); i += 8) {
-                if (i + 8 <= static_cast<std::int64_t>(total_rows)) {
-                    __m256 v_p = _mm256_loadu_ps(&prices[i]);
-                    __m256 v_d = _mm256_loadu_ps(&discounts[i]);
-                    __m256i v_q_int = _mm256_loadu_si256((const __m256i*)&qty[i]);
-                    __m256 v_q = _mm256_cvtepi32_ps(v_q_int);
-                    
-                    __m256 v_disc = _mm256_sub_ps(v_ones, v_d);
-                    __m256 v_prod1 = _mm256_mul_ps(v_p, v_disc);
-                    __m256 v_sales = _mm256_mul_ps(v_prod1, v_q);
-                    
-                    v_sum = _mm256_add_ps(v_sum, v_sales);
-                } else {
-                    for (std::size_t j = i; j < total_rows; ++j) {
-                        local_sum += static_cast<double>(prices[j]) * (1.0 - static_cast<double>(discounts[j])) * static_cast<double>(qty[j]);
-                    }
-                }
-            }
-            
-            local_sum += static_cast<double>(hsum_ps(v_sum));
-            global_sum.add(local_sum);
-        }
-        return global_sum.load();
-#elif defined(__ARM_NEON)
-        const auto prices = table_.prices();
-        const auto discounts = table_.discounts();
-        const auto qty = table_.quantities();
-        const std::size_t total_rows = table_.row_count();
-        
-        concurrency::AtomicAccumulator<double> global_sum(0.0);
-
-        #pragma omp parallel
-        {
-            double local_sum = 0.0;
-            float32x4_t v_sum = vdupq_n_f32(0.0f);
-            float32x4_t v_ones = vdupq_n_f32(1.0f);
-
-            #pragma omp for schedule(static)
-            for (std::int64_t i = 0; i < static_cast<std::int64_t>(total_rows); i += 4) {
-                if (i + 4 <= static_cast<std::int64_t>(total_rows)) {
-                    float32x4_t v_p = vld1q_f32(&prices[i]);
-                    float32x4_t v_d = vld1q_f32(&discounts[i]);
-                    
-                    float q_gather[4] = {
-                        static_cast<float>(qty[i]),
-                        static_cast<float>(qty[i+1]),
-                        static_cast<float>(qty[i+2]),
-                        static_cast<float>(qty[i+3])
-                    };
-                    float32x4_t v_q = vld1q_f32(q_gather);
-                    
-                    float32x4_t v_disc = vsubq_f32(v_ones, v_d);
-                    float32x4_t v_prod1 = vmulq_f32(v_p, v_disc);
-                    float32x4_t v_sales = vmulq_f32(v_prod1, v_q);
-                    
-                    v_sum = vaddq_f32(v_sum, v_sales);
-                } else {
-                    for (std::size_t j = i; j < total_rows; ++j) {
-                        local_sum += static_cast<double>(prices[j]) * (1.0 - static_cast<double>(discounts[j])) * static_cast<double>(qty[j]);
-                    }
-                }
-            }
-            
-            local_sum += static_cast<double>(hsum_ps(v_sum));
-            global_sum.add(local_sum);
-        }
-        return global_sum.load();
+#if defined(PQE_SIMD_AVX2) || defined(PQE_SIMD_NEON)
+        return net_sales_kernel(table_.prices().data(), table_.discounts().data(),
+                                table_.quantities().data(), nullptr, table_.row_count());
 #else
         return sum_net_sales();
 #endif
     }
 
     double OmpAggregator::sum_net_sales_simd(const std::vector<row_id_t>& selection) const noexcept {
-#ifdef __AVX2__
-        const auto prices = table_.prices();
-        const auto discounts = table_.discounts();
-        const auto qty = table_.quantities();
-        const std::size_t sel_size = selection.size();
-        
-        concurrency::AtomicAccumulator<double> global_sum(0.0);
-
-        #pragma omp parallel
-        {
-            double local_sum = 0.0;
-            __m256 v_sum = _mm256_setzero_ps();
-            __m256 v_ones = _mm256_set1_ps(1.0f);
-
-            #pragma omp for schedule(static)
-            for (std::int64_t i = 0; i < static_cast<std::int64_t>(sel_size); i += 8) {
-                if (i + 8 <= static_cast<std::int64_t>(sel_size)) {
-                    __m256i v_idx = _mm256_loadu_si256((const __m256i*)&selection[i]);
-                    
-                    __m256 v_p = _mm256_i32gather_ps(&prices[0], v_idx, 4);
-                    __m256 v_d = _mm256_i32gather_ps(&discounts[0], v_idx, 4);
-                    __m256i v_q_int = _mm256_i32gather_epi32(&qty[0], v_idx, 4);
-                    __m256 v_q = _mm256_cvtepi32_ps(v_q_int);
-                    
-                    __m256 v_disc = _mm256_sub_ps(v_ones, v_d);
-                    __m256 v_prod1 = _mm256_mul_ps(v_p, v_disc);
-                    __m256 v_sales = _mm256_mul_ps(v_prod1, v_q);
-                    
-                    v_sum = _mm256_add_ps(v_sum, v_sales);
-                } else {
-                    for (std::size_t j = i; j < sel_size; ++j) {
-                        row_id_t r = selection[j];
-                        local_sum += static_cast<double>(prices[r]) * (1.0 - static_cast<double>(discounts[r])) * static_cast<double>(qty[r]);
-                    }
-                }
-            }
-            local_sum += static_cast<double>(hsum_ps(v_sum));
-            global_sum.add(local_sum);
-        }
-        return global_sum.load();
-#elif defined(__ARM_NEON)
-        const auto prices = table_.prices();
-        const auto discounts = table_.discounts();
-        const auto qty = table_.quantities();
-        const std::size_t sel_size = selection.size();
-        
-        concurrency::AtomicAccumulator<double> global_sum(0.0);
-
-        #pragma omp parallel
-        {
-            double local_sum = 0.0;
-            float32x4_t v_sum = vdupq_n_f32(0.0f);
-            float32x4_t v_ones = vdupq_n_f32(1.0f);
-
-            #pragma omp for schedule(static)
-            for (std::int64_t i = 0; i < static_cast<std::int64_t>(sel_size); i += 4) {
-                if (i + 4 <= static_cast<std::int64_t>(sel_size)) {
-                    float p_gather[4] = { prices[selection[i]], prices[selection[i+1]], prices[selection[i+2]], prices[selection[i+3]] };
-                    float d_gather[4] = { discounts[selection[i]], discounts[selection[i+1]], discounts[selection[i+2]], discounts[selection[i+3]] };
-                    float q_gather[4] = { static_cast<float>(qty[selection[i]]), static_cast<float>(qty[selection[i+1]]), static_cast<float>(qty[selection[i+2]]), static_cast<float>(qty[selection[i+3]]) };
-                    
-                    float32x4_t v_p = vld1q_f32(p_gather);
-                    float32x4_t v_d = vld1q_f32(d_gather);
-                    float32x4_t v_q = vld1q_f32(q_gather);
-                    
-                    float32x4_t v_disc = vsubq_f32(v_ones, v_d);
-                    float32x4_t v_prod1 = vmulq_f32(v_p, v_disc);
-                    float32x4_t v_sales = vmulq_f32(v_prod1, v_q);
-                    
-                    v_sum = vaddq_f32(v_sum, v_sales);
-                } else {
-                    for (std::size_t j = i; j < sel_size; ++j) {
-                        row_id_t r = selection[j];
-                        local_sum += static_cast<double>(prices[r]) * (1.0 - static_cast<double>(discounts[r])) * static_cast<double>(qty[r]);
-                    }
-                }
-            }
-            local_sum += static_cast<double>(hsum_ps(v_sum));
-            global_sum.add(local_sum);
-        }
-        return global_sum.load();
+#if defined(PQE_SIMD_AVX2) || defined(PQE_SIMD_NEON)
+        return net_sales_kernel(table_.prices().data(), table_.discounts().data(),
+                                table_.quantities().data(), selection.data(), selection.size());
 #else
         return sum_net_sales(selection);
 #endif
