@@ -9,17 +9,11 @@ import webbrowser
 import platform
 import datetime
 
-def run_pqe_engine(data_path, threads):
+from pqe_common import find_engine
+
+def run_pqe_engine(data_path, threads, exe_path):
     print(f"Running PQE Engine on {threads} threads with TPC-H benchmark...")
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    exe_path = os.path.join(base_dir, "build", "bin", "pqe_engine.exe")
-    
-    if not os.path.exists(exe_path):
-        print(f"Error: Executable not found at {exe_path}.")
-        print("Please rebuild the C++ engine (e.g. `cmake -B build` and `cmake --build build --config Release`)")
-        sys.exit(1)
-        
-    cmd = [exe_path, "--data", data_path, "--run-queries", "--threads", str(threads)]
+    cmd = [exe_path, "--data", data_path, "--threads", str(threads)]
     
     result = subprocess.run(cmd, capture_output=True, text=True)
     
@@ -203,9 +197,13 @@ def generate_html(pqe, duck, simd, data_path, threads, output_html="benchmark_da
     if header and sample_records:
         tpch_labels = ["OrderKey (TxID)", "PartKey (CustID)", "Quantity (l_qty)", "ExtPrice (l_price)", "Discount (l_disc)", "Line# (CatID)", "ShipMode (Region)"]
         sample_html += f'<div class="overflow-x-auto"><table class="w-full text-left text-xs mt-3 text-gray-300 border border-gray-700 rounded-lg">'
-        sample_html += f'<thead class="bg-gray-800 text-gray-200"><tr>{"".join(f"<th class=\'py-2 px-3\'>{l}</th>" for l in tpch_labels[:len(header)])}</tr></thead><tbody>'
+        # Cells are built outside the f-strings: nested same-quote f-strings
+        # with backslashes need Python 3.12 (PEP 701); README supports 3.10.
+        header_cells = "".join("<th class='py-2 px-3'>" + l + "</th>" for l in tpch_labels[:len(header)])
+        sample_html += f'<thead class="bg-gray-800 text-gray-200"><tr>{header_cells}</tr></thead><tbody>'
         for rec in sample_records:
-            sample_html += f'<tr class="border-b border-gray-800 hover:bg-gray-800/40 font-mono">{"".join(f"<td class=\'py-1.5 px-3\'>{r}</td>" for r in rec)}</tr>'
+            row_cells = "".join("<td class='py-1.5 px-3'>" + r + "</td>" for r in rec)
+            sample_html += f'<tr class="border-b border-gray-800 hover:bg-gray-800/40 font-mono">{row_cells}</tr>'
         sample_html += f'</tbody></table></div>'
         
     run_timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -342,7 +340,9 @@ def main():
     parser.add_argument("--threads", type=int, default=4, help="Number of worker threads")
     parser.add_argument("--sf", type=float, default=1.0, help="TPC-H scale factor if generation is needed")
     parser.add_argument("--out", type=str, default="benchmark_dashboard.html", help="Output HTML report")
+    parser.add_argument("--exe", type=str, default=None, help="Path to pqe_engine (default: search build/bin)")
     args = parser.parse_args()
+    exe_path = find_engine(args.exe)
     
     # Auto-generate if missing
     if not os.path.exists(args.data):
@@ -350,7 +350,7 @@ def main():
         from generate_tpch_data import generate_tpch_dataset
         generate_tpch_dataset(scale_factor=args.sf, output_path=args.data)
         
-    pqe, simd = run_pqe(args.data, args.threads)
+    pqe, simd = run_pqe(args.data, args.threads, exe_path)
     if not pqe:
         print("Failed to run PQE Engine benchmark.")
         sys.exit(1)

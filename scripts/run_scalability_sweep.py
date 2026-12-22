@@ -18,8 +18,10 @@ import platform
 import datetime
 import json
 
+from pqe_common import find_engine
+
 def run_pqe_for_threads(exe_path, data_path, threads):
-    cmd = [exe_path, "--data", data_path, "--run-queries", "--threads", str(threads)]
+    cmd = [exe_path, "--data", data_path, "--threads", str(threads)]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         print(f"Error executing PQE on {threads} threads:")
@@ -461,14 +463,9 @@ def main():
     parser.add_argument("--data", type=str, default="data/tpch/lineitem_sf1.csv", help="Path to TPC-H lineitem CSV")
     parser.add_argument("--threads", nargs="+", type=int, default=[1, 2, 4, 8], help="List of thread counts to sweep")
     parser.add_argument("--out", type=str, default="scalability_dashboard.html", help="Output HTML report")
+    parser.add_argument("--exe", type=str, default=None, help="Path to pqe_engine (default: search build/bin)")
     args = parser.parse_args()
-
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    exe_path = os.path.join(base_dir, "build", "bin", "pqe_engine.exe")
-
-    if not os.path.exists(exe_path):
-        print(f"Error: {exe_path} not found. Please compile the engine.")
-        sys.exit(1)
+    exe_path = find_engine(args.exe)
 
     print("===============================================================")
     print("  PQE Multi-Thread Scalability & Amdahl's Law Sweep Harness")
