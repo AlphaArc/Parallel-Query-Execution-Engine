@@ -129,7 +129,7 @@ namespace pqe::execution::parallel {
         {
             double local_sum = 0.0;
             #pragma omp for schedule(dynamic, chunk)
-            for (std::size_t i = 0; i < selection.size(); ++i) {
+            for (std::int64_t i = 0; i < static_cast<std::int64_t>(selection.size()); ++i) { // signed: MSVC OpenMP 2.0
                 local_sum += prices[selection[i]];
             }
             global_sum.add(local_sum);
@@ -166,7 +166,7 @@ namespace pqe::execution::parallel {
         {
             std::int64_t local_sum = 0;
             #pragma omp for schedule(dynamic, chunk)
-            for (std::size_t i = 0; i < selection.size(); ++i) {
+            for (std::int64_t i = 0; i < static_cast<std::int64_t>(selection.size()); ++i) { // signed: MSVC OpenMP 2.0
                 local_sum += qty[selection[i]];
             }
             global_sum.add(local_sum);
@@ -304,7 +304,7 @@ namespace pqe::execution::parallel {
             double local_max = -std::numeric_limits<double>::infinity();
 
             #pragma omp for schedule(dynamic, chunk)
-            for (std::size_t i = 0; i < selection.size(); ++i) {
+            for (std::int64_t i = 0; i < static_cast<std::int64_t>(selection.size()); ++i) { // signed: MSVC OpenMP 2.0
                 double p = prices[selection[i]];
                 local_count++;
                 local_sum += p;
@@ -360,7 +360,7 @@ namespace pqe::execution::parallel {
         {
             double local_sum = 0.0;
             #pragma omp for schedule(dynamic, chunk)
-            for (std::size_t i = 0; i < selection.size(); ++i) {
+            for (std::int64_t i = 0; i < static_cast<std::int64_t>(selection.size()); ++i) { // signed: MSVC OpenMP 2.0
                 row_id_t r = selection[i];
                 local_sum += static_cast<double>(prices[r]) * (1.0 - static_cast<double>(discounts[r])) * static_cast<double>(qty[r]);
             }

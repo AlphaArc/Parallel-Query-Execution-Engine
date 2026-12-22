@@ -4,6 +4,7 @@
 #include <omp.h>
 
 #include <algorithm>
+#include <bit>
 
 #ifdef __AVX2__
 #include <immintrin.h>
@@ -58,8 +59,7 @@ namespace pqe::execution::parallel {
                 return;
             }
             while (mask > 0) {
-                const int idx = __builtin_ctz(mask);
-                out.push_back(r + static_cast<row_id_t>(idx));
+                out.push_back(r + static_cast<row_id_t>(std::countr_zero(static_cast<unsigned>(mask))));
                 mask &= (mask - 1);
             }
         }

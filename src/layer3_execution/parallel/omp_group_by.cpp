@@ -133,7 +133,7 @@ namespace pqe::execution::parallel {
             auto& local_overflow = thread_overflows[thread_id];
             
             #pragma omp for schedule(dynamic, chunk)
-            for (std::size_t i = 0; i < selection.size(); ++i) {
+            for (std::int64_t i = 0; i < static_cast<std::int64_t>(selection.size()); ++i) { // signed: MSVC OpenMP 2.0
                 row_id_t r = selection[i];
                 std::int32_t c = cats[r];
                 if (static_cast<std::uint32_t>(c) < FAST_SLOT_CAPACITY) {
