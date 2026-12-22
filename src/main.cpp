@@ -189,8 +189,10 @@ namespace {
             speedup.print_report();
 
             // Hardware SIMD Benchmark
+            // The filter runs inside the timer so the SIMD time covers the whole query.
             pqe::telemetry::ScopedTimer simd_timer("Q3: SIMD Filter + Aggregate Price", total_rows);
-            auto simd_result = agg.aggregate_price_simd(selection);
+            auto simd_selection = filter.filter_quantity_gt(25);
+            auto simd_result = agg.aggregate_price_simd(simd_selection);
             auto simd_metrics = simd_timer.stop(simd_result.count);
             std::cout << "[TELEMETRY - SIMD SPEEDUP (" << simd_arch << ")] Q3: -> Par Time (TN): " << simd_metrics.duration_milliseconds << " ms\n";
         }
@@ -214,9 +216,10 @@ namespace {
 
             // Hardware SIMD Benchmark
             pqe::telemetry::ScopedTimer simd_timer("Q5: SIMD Filter + Aggregate Net Sales", total_rows);
-            auto simd_result = agg.sum_net_sales_simd(selection);
+            auto simd_selection = filter.filter_category_eq(1);
+            auto simd_result = agg.sum_net_sales_simd(simd_selection);
             (void)simd_result;
-            auto simd_metrics = simd_timer.stop(selection.size());
+            auto simd_metrics = simd_timer.stop(simd_selection.size());
             std::cout << "[TELEMETRY - SIMD SPEEDUP (" << simd_arch << ")] Q5: -> Par Time (TN): " << simd_metrics.duration_milliseconds << " ms\n";
         }
 
@@ -239,7 +242,8 @@ namespace {
 
             // Hardware SIMD Benchmark
             pqe::telemetry::ScopedTimer simd_timer("Q7: SIMD Multi-Predicate + Aggregate Price", total_rows);
-            auto simd_result = agg.aggregate_price_simd(selection);
+            auto simd_selection = filter.filter_quantity_and_category(20, 5);
+            auto simd_result = agg.aggregate_price_simd(simd_selection);
             auto simd_metrics = simd_timer.stop(simd_result.count);
             std::cout << "[TELEMETRY - SIMD SPEEDUP (" << simd_arch << ")] Q7: -> Par Time (TN): " << simd_metrics.duration_milliseconds << " ms\n";
         }
