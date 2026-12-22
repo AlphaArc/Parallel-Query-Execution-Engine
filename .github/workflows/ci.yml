@@ -37,7 +37,7 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel
 
-      - name: Correctness test (parallel/SIMD vs sequential)
+      - name: Tests (operators vs sequential reference, query layer)
         run: ctest --test-dir build -C Release --output-on-failure
 
       - name: Engine smoke run on sample data
@@ -45,6 +45,7 @@ jobs:
         run: |
           exe=$(find build/bin -name 'pqe_engine*' -type f | head -n 1)
           "$exe" --data data/sample/sales_250k.csv --threads 2 --repeat 1 --inspect 0
+          "$exe" --data data/sample/sales_250k.csv --threads 2 --repeat 1 --inspect 0 --engine both --explain
 
   python-scripts:
     name: Benchmark scripts compile on Python 3.10

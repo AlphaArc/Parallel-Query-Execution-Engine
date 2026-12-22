@@ -10,6 +10,9 @@
 #include "pqe/layer3_execution/parallel/omp_filter.hpp"
 #include "pqe/layer3_execution/parallel/omp_aggregator.hpp"
 #include "pqe/layer3_execution/parallel/omp_group_by.hpp"
+#include "pqe/layer2_planner/benchmark_queries.hpp"
+#include "pqe/layer2_planner/planner.hpp"
+#include "pqe/layer3_execution/pipeline/executor.hpp"
 #include "pqe/layer5_telemetry/telemetry.hpp"
 #include "pqe/layer5_telemetry/speedup_calculator.hpp"
 #include <omp.h>
@@ -58,6 +61,12 @@ namespace {
                   << "  -t, --threads <num>       Worker thread count (default: 4)\n"
                   << "  -r, --repeat <num>        Timed runs per query; the median is reported (default: 5)\n"
                   << "  -w, --warmup <num>        Untimed warm-up runs per query (default: 1)\n"
+                  << "  --engine <name>           fused (hand-written kernels, default), generic\n"
+                  << "                            (vectorized query engine) or both (adds a\n"
+                  << "                            generic vs fused comparison)\n"
+                  << "  --vector-size <rows>      Rows per vector in the generic engine (1-65536, default: 2048)\n"
+                  << "  --no-dense-groups         Generic GROUP BY always hashes (no direct array for small keys)\n"
+                  << "  --explain                 Print the generic engine's plan for each query\n"
                   << "  --no-queries              Load the data only, skip the query suite\n";
     }
 
@@ -146,15 +155,71 @@ namespace {
         };
     }
 
+    enum class Engine { FUSED, GENERIC, BOTH };
+
     struct RunConfig {
         int threads;
         std::size_t morsel_size;
         int warmup;
         int repeat;
+        Engine engine{Engine::FUSED};
+        std::size_t vector_size{pqe::execution::pipeline::DEFAULT_VECTOR_SIZE};
+        bool explain{false};
+        bool dense_groups{true};
     };
 
-    void run_benchmark(const pqe::storage::ColumnarTable& table, const RunConfig& cfg) {
+    // Generic engine: the same ten queries as builder plans, run by the
+    // vectorized pipeline executor. T1 and TN run the same plans, so the
+    // speedup measures thread scaling; `fused_tn_ms` (if given) is the
+    // hand-written kernels' TN time for the generic/fused ratio.
+    void run_generic(const pqe::storage::ColumnarTable& table, const RunConfig& cfg,
+                     const std::vector<double>& fused_tn_ms) {
+        using namespace pqe::execution::pipeline;
         const std::size_t total_rows = table.row_count();
+        const ExecOptions opts{cfg.vector_size, cfg.morsel_size, cfg.dense_groups};
+
+        std::cout << "\n===============================================================\n";
+        std::cout << "  GENERIC ENGINE (vectorized interpreter, vector size " << cfg.vector_size << ")\n";
+        std::cout << "  T1 and TN run the same generic plans; no hand-written kernels\n";
+        std::cout << "===============================================================\n";
+
+        std::vector<Query> queries;
+        for (const auto& nq : pqe::query::benchmark_queries()) {
+            auto plan = std::make_shared<pqe::query::PhysicalPlan>(
+                pqe::query::plan_query(nq.plan, pqe::storage::ColumnarTable::schema()));
+            if (cfg.explain) {
+                std::cout << "[PLAN] " << nq.id << ": " << plan->explain(pqe::storage::ColumnarTable::schema()) << "\n";
+            }
+            queries.push_back({nq.id + ": " + nq.label, [&table, plan, opts] { return execute(*plan, table, opts).row_count(); }});
+        }
+
+        omp_set_num_threads(1);
+        std::vector<pqe::telemetry::QueryMetrics> t1;
+        for (const auto& q : queries) t1.push_back(measure(q, total_rows, cfg.warmup, cfg.repeat));
+        omp_set_num_threads(cfg.threads);
+
+        for (std::size_t i = 0; i < queries.size(); ++i) {
+            const auto tn = measure(queries[i], total_rows, cfg.warmup, cfg.repeat);
+            const double t1_ms = t1[i].duration_milliseconds;
+            const double tn_ms = tn.duration_milliseconds;
+            std::cout << "[GENERIC] " << queries[i].name.substr(0, queries[i].name.find(':')) << std::fixed
+                      << std::setprecision(2) << ": T1 = " << t1_ms << " ms | TN = " << tn_ms << " ms | speedup = "
+                      << (tn_ms > 0 ? t1_ms / tn_ms : 0.0) << "x";
+            // Ratios of sub-10-microsecond timings (metadata queries) are noise.
+            if (i < fused_tn_ms.size() && fused_tn_ms[i] >= 0.01 && tn_ms >= 0.01) {
+                std::cout << " | fused TN = " << fused_tn_ms[i] << " ms | generic/fused = " << tn_ms / fused_tn_ms[i] << "x";
+            }
+            std::cout << "\n";
+        }
+    }
+
+    void run_benchmark(const pqe::storage::ColumnarTable& table, const RunConfig& cfg) {
+        if (cfg.engine == Engine::GENERIC) {
+            run_generic(table, cfg, {});
+            return;
+        }
+        const std::size_t total_rows = table.row_count();
+        std::vector<double> fused_tn_ms;
 
         std::cout << "\n===============================================================\n";
         std::cout << "  SCALAR SEQUENTIAL REFERENCE (no OpenMP, no SIMD)\n";
@@ -188,6 +253,7 @@ namespace {
 
         for (std::size_t i = 0; i < par.size(); ++i) {
             const auto tn = measure(par[i], total_rows, cfg.warmup, cfg.repeat);
+            fused_tn_ms.push_back(tn.duration_milliseconds);
             pqe::telemetry::ParallelSpeedupMetrics speedup{t1[i], tn, cfg.threads};
             speedup.print_report();
             std::cout << "  -> Scalar Seq Ref:  " << std::fixed << std::setprecision(2)
@@ -200,6 +266,8 @@ namespace {
                           << ": -> Par Time (TN): " << std::fixed << std::setprecision(2) << m.duration_milliseconds << " ms\n";
             }
         }
+
+        if (cfg.engine == Engine::BOTH) run_generic(table, cfg, fused_tn_ms);
     }
 }
 
@@ -213,6 +281,10 @@ int main(int argc, char* argv[]) {
     int num_threads = 4;
     int repeat = 5;
     int warmup = 1;
+    Engine engine = Engine::FUSED;
+    std::size_t vector_size = pqe::execution::pipeline::DEFAULT_VECTOR_SIZE;
+    bool explain = false;
+    bool dense_groups = true;
 
     const std::vector<std::string_view> args(argv + 1, argv + argc);
     for (std::size_t i = 0; i < args.size(); ++i) {
@@ -231,6 +303,26 @@ int main(int argc, char* argv[]) {
             repeat = std::max(1, std::stoi(std::string(args[++i])));
         } else if ((args[i] == "-w" || args[i] == "--warmup") && i + 1 < args.size()) {
             warmup = std::max(0, std::stoi(std::string(args[++i])));
+        } else if (args[i] == "--engine" && i + 1 < args.size()) {
+            const auto name = args[++i];
+            if (name == "fused") engine = Engine::FUSED;
+            else if (name == "generic") engine = Engine::GENERIC;
+            else if (name == "both") engine = Engine::BOTH;
+            else {
+                std::cerr << "[ERROR] --engine must be fused, generic or both\n";
+                return 1;
+            }
+        } else if (args[i] == "--vector-size" && i + 1 < args.size()) {
+            vector_size = static_cast<std::size_t>(std::stoull(std::string(args[++i])));
+            if (vector_size == 0 || vector_size > pqe::execution::pipeline::MAX_VECTOR_SIZE) {
+                std::cerr << "[ERROR] --vector-size must be between 1 and "
+                          << pqe::execution::pipeline::MAX_VECTOR_SIZE << "\n";
+                return 1;
+            }
+        } else if (args[i] == "--no-dense-groups") {
+            dense_groups = false;
+        } else if (args[i] == "--explain") {
+            explain = true;
         } else if (args[i] == "--no-queries") {
             run_queries = false;
         }
@@ -244,6 +336,13 @@ int main(int argc, char* argv[]) {
     }
     std::cout << "[CONFIG] Target Dataset: " << data_path << "\n";
     std::cout << "[CONFIG] Morsel Chunk Size: " << morsel_size << " rows\n";
+    if (morsel_size == 0) {
+        std::cerr << "[ERROR] --morsel-size must be at least 1\n";
+        return 1;
+    }
+    std::cout << "[CONFIG] Engine: " << (engine == Engine::FUSED ? "fused" : engine == Engine::GENERIC ? "generic" : "both")
+              << (engine == Engine::FUSED ? "" : ", vector size " + std::to_string(vector_size) + " rows"
+                  + (dense_groups ? "" : ", GROUP BY always hashes")) << "\n";
     std::cout << "[CONFIG] Threads: " << num_threads << ", timed runs: " << repeat << " (median), warm-up runs: " << warmup << "\n";
     std::cout << "---------------------------------------------------------------\n";
 
@@ -330,7 +429,7 @@ int main(int argc, char* argv[]) {
 
     // Step 5: Always run or conditionally run sequential & parallel query suite
     if (run_queries) {
-        run_benchmark(table, RunConfig{num_threads, morsel_size, warmup, repeat});
+        run_benchmark(table, RunConfig{num_threads, morsel_size, warmup, repeat, engine, vector_size, explain, dense_groups});
     }
 
     std::cout << "===============================================================\n";

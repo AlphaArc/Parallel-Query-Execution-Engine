@@ -1,6 +1,16 @@
 # Design: Expression and Query Plan Layer (Layer 2)
 
-Status: **Draft for review** · Branch: `feature/query-layer` (based on `fix/code-review-2026-12`)
+Status: **Milestone 1 implemented** (M1a-M1e) · Branch: `feature/query-layer` (based on `fix/code-review-2026-12`)
+
+Changes from the draft, made during implementation:
+- The `--fast-paths` switch was dropped: `--engine fused|generic|both` already
+  gives the generic vs hand-written comparison without mixing the two.
+- No separate `Project` node in M1: aggregates take expressions directly.
+  Output projection arrives with SQL `SELECT` lists in M2.
+- `GROUP BY` uses a flat open-addressing table (std::unordered_map was 2-3x
+  slower) plus the direct-array path for single keys in [0, 4096),
+  switchable with `--no-dense-groups`.
+- First results: [`docs/results/2026-12-23-vector-size-sweep.md`](../results/2026-12-23-vector-size-sweep.md).
 
 ## 1. Why
 
