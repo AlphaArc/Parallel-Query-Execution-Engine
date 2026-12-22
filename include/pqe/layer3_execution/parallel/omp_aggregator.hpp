@@ -13,7 +13,10 @@ namespace pqe::execution::parallel {
 
     class OmpAggregator {
     public:
-        explicit OmpAggregator(const storage::ColumnarTable& table) noexcept;
+        // morsel_size: rows per work unit handed to a thread (also the chunk
+        // size when iterating over a selection vector).
+        explicit OmpAggregator(const storage::ColumnarTable& table,
+                       std::size_t morsel_size = pqe::DEFAULT_MORSEL_SIZE) noexcept;
 
         // COUNT: over full table or selection vector
         [[nodiscard]] std::size_t count() const noexcept;
@@ -47,6 +50,7 @@ namespace pqe::execution::parallel {
 
     private:
         const storage::ColumnarTable& table_;
+        std::size_t morsel_size_;
     };
 
 } // namespace pqe::execution::parallel

@@ -94,16 +94,18 @@ namespace {
         }
     }
 
-    void run_suite(const storage::ColumnarTable& table, int threads) {
-        std::cout << "-- " << table.row_count() << " rows, " << threads << " thread(s)\n";
+    void run_suite(const storage::ColumnarTable& table, int threads,
+                   std::size_t morsel = DEFAULT_MORSEL_SIZE) {
+        std::cout << "-- " << table.row_count() << " rows, " << threads << " thread(s), morsel "
+                  << morsel << "\n";
         omp_set_num_threads(threads);
 
         sequential::SeqFilter sf(table);
         sequential::SeqAggregator sa(table);
         sequential::SeqGroupBy sg(table);
-        parallel::OmpFilter pf(table);
-        parallel::OmpAggregator pa(table);
-        parallel::OmpGroupBy pg(table);
+        parallel::OmpFilter pf(table, morsel);
+        parallel::OmpAggregator pa(table, morsel);
+        parallel::OmpGroupBy pg(table, morsel);
 
         // Filters: identical row IDs in identical (ascending) order.
         const auto s_q25 = sf.filter_quantity_gt(25);
@@ -171,6 +173,10 @@ int main() {
     for (int threads : {1, 4, 8}) {
         run_suite(big, threads);
     }
+    // Non-default morsel sizes, including one smaller than a SIMD vector.
+    run_suite(big, 4, 4096);
+    run_suite(big, 4, 777'777);
+    run_suite(tiny, 4, 3);
     run_suite(tiny, 4);
     run_suite(empty, 4);
 

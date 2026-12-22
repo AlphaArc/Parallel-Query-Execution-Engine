@@ -89,8 +89,8 @@ namespace {
 
 namespace pqe::execution::parallel {
 
-    OmpAggregator::OmpAggregator(const storage::ColumnarTable& table) noexcept
-        : table_(table) {}
+    OmpAggregator::OmpAggregator(const storage::ColumnarTable& table, std::size_t morsel_size) noexcept
+        : table_(table), morsel_size_(morsel_size == 0 ? pqe::DEFAULT_MORSEL_SIZE : morsel_size) {}
 
     std::size_t OmpAggregator::count() const noexcept {
         return table_.row_count();
@@ -102,7 +102,7 @@ namespace pqe::execution::parallel {
 
     double OmpAggregator::sum_price() const noexcept {
         const auto prices = table_.prices();
-        storage::MorselAllocator allocator(table_.row_count(), pqe::DEFAULT_MORSEL_SIZE);
+        storage::MorselAllocator allocator(table_.row_count(), morsel_size_);
         concurrency::AtomicAccumulator<double> global_sum(0.0);
 
         #pragma omp parallel
@@ -123,10 +123,12 @@ namespace pqe::execution::parallel {
         const auto prices = table_.prices();
         concurrency::AtomicAccumulator<double> global_sum(0.0);
 
+        const auto chunk = static_cast<int>(std::min<std::size_t>(morsel_size_, 1u << 30));
+
         #pragma omp parallel
         {
             double local_sum = 0.0;
-            #pragma omp for schedule(dynamic, 10000)
+            #pragma omp for schedule(dynamic, chunk)
             for (std::size_t i = 0; i < selection.size(); ++i) {
                 local_sum += prices[selection[i]];
             }
@@ -137,7 +139,7 @@ namespace pqe::execution::parallel {
 
     std::int64_t OmpAggregator::sum_quantity() const noexcept {
         const auto qty = table_.quantities();
-        storage::MorselAllocator allocator(table_.row_count(), pqe::DEFAULT_MORSEL_SIZE);
+        storage::MorselAllocator allocator(table_.row_count(), morsel_size_);
         concurrency::AtomicAccumulator<std::int64_t> global_sum(0);
 
         #pragma omp parallel
@@ -158,10 +160,12 @@ namespace pqe::execution::parallel {
         const auto qty = table_.quantities();
         concurrency::AtomicAccumulator<std::int64_t> global_sum(0);
 
+        const auto chunk = static_cast<int>(std::min<std::size_t>(morsel_size_, 1u << 30));
+
         #pragma omp parallel
         {
             std::int64_t local_sum = 0;
-            #pragma omp for schedule(dynamic, 10000)
+            #pragma omp for schedule(dynamic, chunk)
             for (std::size_t i = 0; i < selection.size(); ++i) {
                 local_sum += qty[selection[i]];
             }
@@ -174,7 +178,7 @@ namespace pqe::execution::parallel {
     std::int64_t OmpAggregator::sum_quantity_where_category(std::int32_t target_category) const noexcept {
         const auto cats = table_.category_ids();
         const auto qty = table_.quantities();
-        storage::MorselAllocator allocator(table_.row_count(), pqe::DEFAULT_MORSEL_SIZE);
+        storage::MorselAllocator allocator(table_.row_count(), morsel_size_);
         concurrency::AtomicAccumulator<std::int64_t> global_sum(0);
 
         #pragma omp parallel
@@ -197,7 +201,7 @@ namespace pqe::execution::parallel {
 #if defined(PQE_SIMD_AVX2)
         const auto cats = table_.category_ids();
         const auto qty = table_.quantities();
-        storage::MorselAllocator allocator(table_.row_count(), pqe::DEFAULT_MORSEL_SIZE);
+        storage::MorselAllocator allocator(table_.row_count(), morsel_size_);
         concurrency::AtomicAccumulator<std::int64_t> global_sum(0);
 
         #pragma omp parallel
@@ -242,7 +246,7 @@ namespace pqe::execution::parallel {
 
     ScalarAggregateResult OmpAggregator::aggregate_price() const noexcept {
         const auto prices = table_.prices();
-        storage::MorselAllocator allocator(table_.row_count(), pqe::DEFAULT_MORSEL_SIZE);
+        storage::MorselAllocator allocator(table_.row_count(), morsel_size_);
 
         concurrency::AtomicAccumulator<std::size_t> total_count(0);
         concurrency::AtomicAccumulator<double> total_sum(0.0);
@@ -290,6 +294,8 @@ namespace pqe::execution::parallel {
         concurrency::AtomicAccumulator<double> global_min(std::numeric_limits<double>::infinity());
         concurrency::AtomicAccumulator<double> global_max(-std::numeric_limits<double>::infinity());
 
+        const auto chunk = static_cast<int>(std::min<std::size_t>(morsel_size_, 1u << 30));
+
         #pragma omp parallel
         {
             std::size_t local_count = 0;
@@ -297,7 +303,7 @@ namespace pqe::execution::parallel {
             double local_min = std::numeric_limits<double>::infinity();
             double local_max = -std::numeric_limits<double>::infinity();
 
-            #pragma omp for schedule(dynamic, 10000)
+            #pragma omp for schedule(dynamic, chunk)
             for (std::size_t i = 0; i < selection.size(); ++i) {
                 double p = prices[selection[i]];
                 local_count++;
@@ -325,7 +331,7 @@ namespace pqe::execution::parallel {
         const auto prices = table_.prices();
         const auto discounts = table_.discounts();
         const auto qty = table_.quantities();
-        storage::MorselAllocator allocator(table_.row_count(), pqe::DEFAULT_MORSEL_SIZE);
+        storage::MorselAllocator allocator(table_.row_count(), morsel_size_);
         concurrency::AtomicAccumulator<double> global_sum(0.0);
 
         #pragma omp parallel
@@ -348,10 +354,12 @@ namespace pqe::execution::parallel {
         const auto qty = table_.quantities();
         concurrency::AtomicAccumulator<double> global_sum(0.0);
 
+        const auto chunk = static_cast<int>(std::min<std::size_t>(morsel_size_, 1u << 30));
+
         #pragma omp parallel
         {
             double local_sum = 0.0;
-            #pragma omp for schedule(dynamic, 10000)
+            #pragma omp for schedule(dynamic, chunk)
             for (std::size_t i = 0; i < selection.size(); ++i) {
                 row_id_t r = selection[i];
                 local_sum += static_cast<double>(prices[r]) * (1.0 - static_cast<double>(discounts[r])) * static_cast<double>(qty[r]);

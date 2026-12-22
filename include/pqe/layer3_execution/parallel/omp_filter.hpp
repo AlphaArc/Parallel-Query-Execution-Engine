@@ -10,7 +10,10 @@ namespace pqe::execution::parallel {
 
     class OmpFilter {
     public:
-        explicit OmpFilter(const storage::ColumnarTable& table) noexcept;
+        // morsel_size: rows per work unit handed to a thread (also the chunk
+        // size when iterating over a selection vector).
+        explicit OmpFilter(const storage::ColumnarTable& table,
+                       std::size_t morsel_size = pqe::DEFAULT_MORSEL_SIZE) noexcept;
 
         // Custom predicate evaluation over full table
         [[nodiscard]] std::vector<row_id_t> filter(
@@ -33,6 +36,7 @@ namespace pqe::execution::parallel {
 
     private:
         const storage::ColumnarTable& table_;
+        std::size_t morsel_size_;
     };
 
 } // namespace pqe::execution::parallel

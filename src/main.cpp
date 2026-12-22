@@ -148,7 +148,8 @@ namespace {
         return results;
     }
 
-    void run_parallel_queries(const pqe::storage::ColumnarTable& table, int threads, const BenchmarkMetrics& seq_metrics) {
+    void run_parallel_queries(const pqe::storage::ColumnarTable& table, int threads, std::size_t morsel_size,
+                              const BenchmarkMetrics& seq_metrics) {
         std::cout << "\n===============================================================\n";
         std::cout << "  EXECUTING PARALLEL QUERIES (TN = " << threads << ")\n";
         std::cout << "===============================================================\n";
@@ -156,10 +157,10 @@ namespace {
         omp_set_num_threads(threads);
 
         const std::size_t total_rows = table.row_count();
-        pqe::execution::parallel::OmpScan scan(table);
-        pqe::execution::parallel::OmpFilter filter(table);
-        pqe::execution::parallel::OmpAggregator agg(table);
-        pqe::execution::parallel::OmpGroupBy group_by(table);
+        pqe::execution::parallel::OmpScan scan(table, morsel_size);
+        pqe::execution::parallel::OmpFilter filter(table, morsel_size);
+        pqe::execution::parallel::OmpAggregator agg(table, morsel_size);
+        pqe::execution::parallel::OmpGroupBy group_by(table, morsel_size);
         
         auto simd_arch = pqe::execution::parallel::OmpAggregator::get_simd_architecture_name();
 
@@ -384,7 +385,7 @@ int main(int argc, char* argv[]) {
 
     // Step 4: Morsel Partitioning Diagnostics
     std::cout << "---------------------------------------------------------------\n";
-    std::cout << "[STAGE 3] Partitioning dataset into 100k morsels...\n";
+    std::cout << "[STAGE 3] Partitioning dataset into " << morsel_size << "-row morsels...\n";
     pqe::storage::MorselAllocator allocator(table, morsel_size);
 
     std::cout << "  -> Total morsels created: " << allocator.morsel_count() << "\n";
@@ -401,7 +402,7 @@ int main(int argc, char* argv[]) {
     // Step 5: Always run or conditionally run sequential & parallel query suite
     if (run_queries) {
         auto seq_metrics = run_sequential_queries(table);
-        run_parallel_queries(table, num_threads, seq_metrics);
+        run_parallel_queries(table, num_threads, morsel_size, seq_metrics);
     }
 
     std::cout << "===============================================================\n";

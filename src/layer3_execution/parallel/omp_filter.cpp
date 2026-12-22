@@ -66,12 +66,12 @@ namespace pqe::execution::parallel {
 #endif
     } // namespace
 
-    OmpFilter::OmpFilter(const storage::ColumnarTable& table) noexcept
-        : table_(table) {}
+    OmpFilter::OmpFilter(const storage::ColumnarTable& table, std::size_t morsel_size) noexcept
+        : table_(table), morsel_size_(morsel_size == 0 ? pqe::DEFAULT_MORSEL_SIZE : morsel_size) {}
 
     std::vector<row_id_t> OmpFilter::filter(
         const std::function<bool(row_id_t)>& predicate) const {
-        return filter_by_morsel(table_.row_count(), pqe::DEFAULT_MORSEL_SIZE,
+        return filter_by_morsel(table_.row_count(), morsel_size_,
             [&](row_id_t start, row_id_t end, std::vector<row_id_t>& out) {
                 for (row_id_t r = start; r < end; ++r) {
                     if (predicate(r)) out.push_back(r);
@@ -83,7 +83,7 @@ namespace pqe::execution::parallel {
         const std::vector<row_id_t>& input_selection,
         const std::function<bool(row_id_t)>& predicate) const {
         // Morsels here are ranges of positions in the input selection.
-        return filter_by_morsel(input_selection.size(), pqe::DEFAULT_MORSEL_SIZE,
+        return filter_by_morsel(input_selection.size(), morsel_size_,
             [&](row_id_t start, row_id_t end, std::vector<row_id_t>& out) {
                 for (row_id_t i = start; i < end; ++i) {
                     const row_id_t r = input_selection[i];
@@ -94,7 +94,7 @@ namespace pqe::execution::parallel {
 
     std::vector<row_id_t> OmpFilter::filter_quantity_gt(std::int32_t threshold) const {
         const auto qty = table_.quantities();
-        return filter_by_morsel(table_.row_count(), pqe::DEFAULT_MORSEL_SIZE,
+        return filter_by_morsel(table_.row_count(), morsel_size_,
             [&](row_id_t start, row_id_t end, std::vector<row_id_t>& out) {
                 row_id_t r = start;
 #ifdef __AVX2__
@@ -113,7 +113,7 @@ namespace pqe::execution::parallel {
 
     std::vector<row_id_t> OmpFilter::filter_category_eq(std::int32_t target_category) const {
         const auto cats = table_.category_ids();
-        return filter_by_morsel(table_.row_count(), pqe::DEFAULT_MORSEL_SIZE,
+        return filter_by_morsel(table_.row_count(), morsel_size_,
             [&](row_id_t start, row_id_t end, std::vector<row_id_t>& out) {
                 row_id_t r = start;
 #ifdef __AVX2__
@@ -134,7 +134,7 @@ namespace pqe::execution::parallel {
         std::int32_t quantity_gt, std::int32_t category_eq) const {
         const auto qty = table_.quantities();
         const auto cats = table_.category_ids();
-        return filter_by_morsel(table_.row_count(), pqe::DEFAULT_MORSEL_SIZE,
+        return filter_by_morsel(table_.row_count(), morsel_size_,
             [&](row_id_t start, row_id_t end, std::vector<row_id_t>& out) {
                 row_id_t r = start;
 #ifdef __AVX2__
