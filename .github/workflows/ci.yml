@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86-64 (GCC, AVX2)
+            os: ubuntu-latest
+          - name: Linux ARM64 (GCC, NEON)
+            os: ubuntu-24.04-arm
+          - name: macOS ARM64 (AppleClang, NEON)
+            os: macos-latest
+          - name: Windows x86-64 (MSVC, AVX2)
+            os: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install OpenMP (macOS)
+        if: runner.os == 'macOS'
+        run: brew install libomp
+
+      - name: Configure
+        shell: bash
+        run: |
+          extra=""
+          if [ "$RUNNER_OS" = "macOS" ]; then extra="-DOpenMP_ROOT=$(brew --prefix libomp)"; fi
+          cmake -B build -DCMAKE_BUILD_TYPE=Release $extra
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Correctness test (parallel/SIMD vs sequential)
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Engine smoke run on sample data
+        shell: bash
+        run: |
+          exe=$(find build/bin -name 'pqe_engine*' -type f | head -n 1)
+          "$exe" --data data/sample/sales_250k.csv --threads 2 --repeat 1 --inspect 0
+
+  python-scripts:
+    name: Benchmark scripts compile on Python 3.10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - run: python -m py_compile scripts/*.py
