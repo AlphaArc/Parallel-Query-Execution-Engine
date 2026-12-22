@@ -135,3 +135,17 @@ target_link_libraries(pqe_engine PRIVATE pqe_core pqe_storage)
 if(OpenMP_CXX_FOUND)
     target_link_libraries(pqe_engine PRIVATE OpenMP::OpenMP_CXX)
 endif()
+
+# ==============================================================================
+# Tests: parallel and SIMD operators must match the sequential reference
+# ==============================================================================
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(correctness_test tests/correctness_test.cpp)
+    target_compile_options(correctness_test PRIVATE ${PQE_WARNING_FLAGS})
+    target_link_libraries(correctness_test PRIVATE pqe_core pqe_storage)
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(correctness_test PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+    add_test(NAME correctness COMMAND correctness_test)
+endif()
