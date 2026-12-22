@@ -7,9 +7,20 @@
 #include "pqe/layer2_planner/expression.hpp"
 #include "pqe/layer3_execution/pipeline/data_chunk.hpp"
 #include "pqe/layer3_execution/pipeline/expression_executor.hpp"
+#include "pqe/layer2_planner/benchmark_queries.hpp"
+#include "pqe/layer2_planner/logical_plan.hpp"
+#include "pqe/layer2_planner/planner.hpp"
+#include "pqe/layer3_execution/pipeline/executor.hpp"
+#include "pqe/layer3_execution/sequential/seq_aggregator.hpp"
+#include "pqe/layer3_execution/sequential/seq_filter.hpp"
+#include "pqe/layer3_execution/sequential/seq_group_by.hpp"
+
+#include <omp.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <map>
 #include <functional>
 #include <iostream>
 #include <random>
@@ -21,9 +32,11 @@ namespace {
     using namespace pqe;
     using namespace pqe::execution::pipeline;
     using namespace pqe::query;
+    using namespace pqe::execution;
 
     int g_failures = 0;
     int g_checks = 0;
+    int g_skipped = 0;
 
     void check(bool ok, const std::string& what) {
         ++g_checks;
@@ -295,13 +308,270 @@ namespace {
         }
     }
 
+    // ------------------------------------------------------------- M1c/M1d
+    bool close(double a, double b, double rel = 1e-9) {
+        if (a == b) return true;
+        const double scale = std::max(std::fabs(a), std::fabs(b));
+        return std::fabs(a - b) <= rel * scale;
+    }
+
+    std::string tag(const std::string& q, int threads, const ExecOptions& o, std::size_t rows) {
+        return q + " [rows=" + std::to_string(rows) + " t=" + std::to_string(threads) + " morsel=" +
+               std::to_string(o.morsel_size) + " vec=" + std::to_string(o.vector_size) + "]";
+    }
+
+    void check_price_stats(const QueryResult& r, const sequential::ScalarAggregateResult& want, const std::string& t) {
+        check(r.rows.size() == 1, t + " one row");
+        if (r.rows.size() != 1) return;
+        check(r.at(0, "COUNT(*)").i == static_cast<std::int64_t>(want.count), t + " count");
+        check(close(r.at(0, "SUM(Price)").f, want.sum), t + " sum");
+        check(close(r.at(0, "AVG(Price)").f, want.avg), t + " avg");
+        if (want.count > 0) {
+            check(r.at(0, "MIN(Price)").f == want.min && r.at(0, "MAX(Price)").f == want.max, t + " min/max");
+        } else {
+            check(r.at(0, "MIN(Price)").f == 0.0 && r.at(0, "MAX(Price)").f == 0.0, t + " empty min/max are 0");
+        }
+    }
+
+    void check_groups(const QueryResult& r, const std::vector<sequential::GroupResultRow>& want, const std::string& t) {
+        check(r.rows.size() == want.size(), t + " group count");
+        for (std::size_t g = 0; g < std::min(r.rows.size(), want.size()); ++g) {
+            const auto& m = want[g].metrics;
+            const bool ok = r.at(g, "CategoryID").i == want[g].category_id &&
+                            r.at(g, "COUNT(*)").i == static_cast<std::int64_t>(m.count) &&
+                            r.at(g, "SUM(Quantity)").i == m.sum_quantity &&
+                            close(r.at(g, "SUM(Price)").f, m.sum_price) &&
+                            r.at(g, "MIN(Price)").f == m.min_price && r.at(g, "MAX(Price)").f == m.max_price &&
+                            close(r.at(g, "AVG(Price)").f, m.avg_price());
+            check(ok, t + " group " + std::to_string(g));
+        }
+    }
+
+    // Every benchmark query through the generic engine must match the
+    // sequential reference operators.
+    void run_benchmark_equivalence(const storage::ColumnarTable& t, int threads, ExecOptions opt) {
+        omp_set_num_threads(threads);
+        sequential::SeqFilter sf(t);
+        sequential::SeqAggregator sa(t);
+        sequential::SeqGroupBy sg(t);
+        const auto& schema = storage::ColumnarTable::schema();
+        const std::size_t n = t.row_count();
+
+        for (const auto& q : benchmark_queries()) {
+            const std::string tg = tag(q.id, threads, opt, n);
+            const auto plan = plan_query(q.plan, schema);
+            const QueryResult r = execute(plan, t, opt);
+            if (q.id == "Q1") {
+                check(plan.sink == SinkKind::METADATA_COUNT, tg + " uses metadata");
+                check(r.at(0, "COUNT(*)").i == static_cast<std::int64_t>(n), tg);
+            } else if (q.id == "Q2") {
+                check(r.is_row_ids && r.row_ids == sf.filter_quantity_and_category(25, 2), tg + " row ids in order");
+            } else if (q.id == "Q3") {
+                check_price_stats(r, sa.aggregate_price(sf.filter_quantity_gt(25)), tg);
+            } else if (q.id == "Q4") {
+                check_groups(r, sg.group_by_category_sorted(), tg);
+            } else if (q.id == "Q5") {
+                const auto sel = sf.filter_category_eq(1);
+                check(r.at(0, "COUNT(*)").i == static_cast<std::int64_t>(sel.size()) &&
+                      close(r.at(0, "net_sales").f, sa.sum_net_sales(sel)), tg);
+            } else if (q.id == "Q6") {
+                check(r.at(0, "COUNT(*)").i == static_cast<std::int64_t>(sf.filter_quantity_gt(45).size()), tg);
+            } else if (q.id == "Q7") {
+                check_price_stats(r, sa.aggregate_price(sf.filter_quantity_and_category(20, 5)), tg);
+            } else if (q.id == "Q8") {
+                check_groups(r, sg.group_by_category_sorted(sf.filter_quantity_gt(25)), tg);
+            } else if (q.id == "Q9") {
+                check(close(r.at(0, "net_sales").f, sa.sum_net_sales()), tg);
+            } else if (q.id == "Q10") {
+                check(r.at(0, "SUM(Quantity)").i == sa.sum_quantity_where_category(4), tg);
+            }
+        }
+    }
+
+    void test_benchmark_queries() {
+        std::cout << "[benchmark queries: generic engine vs sequential operators]\n";
+        const auto big = make_table(1'000'003);
+        const auto tiny = make_table(13);
+        const storage::ColumnarTable empty;
+
+        for (int threads : {1, 4, 8}) run_benchmark_equivalence(big, threads, {});
+        run_benchmark_equivalence(big, 4, {DEFAULT_VECTOR_SIZE, 4096});
+        run_benchmark_equivalence(big, 4, {DEFAULT_VECTOR_SIZE, 777'777});
+        run_benchmark_equivalence(big, 4, {256, DEFAULT_MORSEL_SIZE});
+        run_benchmark_equivalence(big, 4, {MAX_VECTOR_SIZE, DEFAULT_MORSEL_SIZE});
+        run_benchmark_equivalence(big, 4, {1000, 3333});        // vector does not divide morsel
+        run_benchmark_equivalence(tiny, 4, {1, 3});
+        run_benchmark_equivalence(tiny, 4, {});
+        run_benchmark_equivalence(empty, 4, {});
+    }
+
+    // Floating-point sums must be bit-identical across thread counts.
+    void test_determinism() {
+        std::cout << "[determinism across thread counts]\n";
+        const auto t = make_table(1'000'003);
+        for (const auto& q : benchmark_queries()) {
+            omp_set_num_threads(1);
+            const auto one = run_query(q.plan, t);
+            omp_set_num_threads(8);
+            bool same = true;
+            for (int rep = 0; rep < 3; ++rep) {
+                const auto many = run_query(q.plan, t);
+                same = same && many.rows == one.rows && many.row_ids == one.row_ids;
+            }
+            check(same, q.id + " identical at 1 and 8 threads");
+        }
+    }
+
+    // Random whole queries vs a brute-force reference built on evaluate_row.
+    void test_random_queries() {
+        std::cout << "[random queries vs brute-force reference]\n";
+        const auto t = make_table(5003, 11);
+        const auto& schema = storage::ColumnarTable::schema();
+        ExprGen gen(77);
+        omp_set_num_threads(4);
+        const AggKind kinds[] = {AggKind::COUNT_STAR, AggKind::SUM, AggKind::MIN, AggKind::MAX, AggKind::AVG};
+        int failures = 0;
+        for (int iter = 0; iter < 300; ++iter) {
+            QueryBuilder qb;
+            if (iter % 4 != 0) qb.filter(gen.boolean(1 + iter % 3));
+            std::vector<E> keys;
+            if (iter % 3 != 0) {
+                static const char* key_cols[] = {"CategoryID", "Quantity"};
+                keys.push_back(col(key_cols[gen.pick(2)]));
+                if (iter % 5 == 0) keys.push_back(col("CategoryID") * 2 - 1);
+                qb.group_by(keys);
+            }
+            std::vector<AggSpec> aggs;
+            const int na = 1 + gen.pick(3);
+            for (int a = 0; a < na; ++a) {
+                const AggKind k = kinds[gen.pick(5)];
+                const E arg = gen.numeric(1 + gen.pick(2));
+                AggSpec spec = k == AggKind::COUNT_STAR ? count_star()
+                             : k == AggKind::SUM ? sum(arg) : k == AggKind::MIN ? min(arg)
+                             : k == AggKind::MAX ? max(arg) : avg(arg);
+                aggs.push_back(spec.as("a" + std::to_string(a)));
+            }
+            qb.aggregate(aggs);
+            const LogicalPlan lp = qb.build();
+
+            PhysicalPlan plan;
+            try { plan = plan_query(lp, schema); } catch (const BindError&) { ++g_skipped; continue; }
+            const ExecOptions opt{static_cast<std::size_t>(1 + gen.pick(3000)), static_cast<std::size_t>(1 + gen.pick(2000))};
+            const QueryResult got = execute(plan, t, opt);
+
+            // Reference: evaluate every row with the scalar evaluator.
+            std::map<std::vector<std::int64_t>, std::vector<std::vector<Value>>> groups;   // key -> per-agg row values
+            std::vector<std::vector<std::int64_t>> order;
+            for (std::size_t r = 0; r < t.row_count(); ++r) {
+                const auto row = static_cast<row_id_t>(r);
+                if (plan.filter && evaluate_row(*plan.filter, &t, row).i == 0) continue;
+                std::vector<std::int64_t> key;
+                for (const auto& k : plan.group_keys) key.push_back(evaluate_row(*k, &t, row).i);
+                auto [it, inserted] = groups.try_emplace(key, std::vector<std::vector<Value>>(plan.aggregates.size()));
+                if (inserted) order.push_back(key);
+                for (std::size_t a = 0; a < plan.aggregates.size(); ++a) {
+                    const int in = plan.aggregates[a].input;
+                    it->second[a].push_back(in < 0 ? Value::int64(1)
+                                                   : evaluate_row(*plan.agg_inputs[static_cast<std::size_t>(in)], &t, row));
+                }
+            }
+            if (plan.group_keys.empty() && groups.empty()) {
+                groups[{}] = std::vector<std::vector<Value>>(plan.aggregates.size());
+                order.push_back({});
+            }
+
+            bool ok = got.rows.size() == order.size();
+            for (std::size_t g = 0; ok && g < order.size(); ++g) {
+                const auto& vals = groups[order[g]];
+                const auto& row = got.rows[g];   // first-seen order = table order
+                for (std::size_t k = 0; ok && k < plan.group_keys.size(); ++k) ok = row[k].i == order[g][k];
+                for (std::size_t a = 0; ok && a < plan.aggregates.size(); ++a) {
+                    const auto& agg = plan.aggregates[a];
+                    const Value& v = row[plan.group_keys.size() + a];
+                    const auto& xs = vals[a];
+                    const bool fp = agg.input_type == LogicalType::FLOAT64;
+                    std::int64_t cnt = static_cast<std::int64_t>(xs.size());
+                    std::uint64_t isum = 0; double fsum = 0;
+                    std::int64_t imin = INT64_MAX, imax = INT64_MIN; double fmin = INFINITY, fmax = -INFINITY;
+                    for (const auto& x : xs) {
+                        isum += static_cast<std::uint64_t>(x.i); fsum += x.f;
+                        imin = std::min(imin, x.i); imax = std::max(imax, x.i);
+                        fmin = std::min(fmin, x.f); fmax = std::max(fmax, x.f);
+                    }
+                    switch (agg.kind) {
+                        case AggKind::COUNT_STAR: case AggKind::COUNT: ok = v.i == cnt; break;
+                        case AggKind::SUM: ok = fp ? close(v.f, fsum, 1e-7) : v.i == static_cast<std::int64_t>(isum); break;
+                        case AggKind::MIN: ok = cnt == 0 || (fp ? (v.f == fmin || (fmin != fmin)) : v.i == imin); break;
+                        case AggKind::MAX: ok = cnt == 0 || (fp ? (v.f == fmax || (fmax != fmax)) : v.i == imax); break;
+                        case AggKind::AVG: {
+                            const double total = fp ? fsum : static_cast<double>(static_cast<std::int64_t>(isum));
+                            ok = cnt == 0 ? v.f == 0.0 : close(v.f, total / static_cast<double>(cnt), 1e-7);
+                            break;
+                        }
+                    }
+                    if (!ok && std::isnan(v.f)) ok = true;   // NaN inputs (0/0) propagate differently through min/max
+                }
+            }
+            if (!ok && failures++ < 5) std::cout << "    " << lp.to_string() << "\n";
+            check(ok, "random query " + std::to_string(iter));
+        }
+    }
+
+    void test_planner_and_results() {
+        std::cout << "[planner and result handling]\n";
+        const auto& schema = storage::ColumnarTable::schema();
+        const auto t = make_table(1000);
+        omp_set_num_threads(4);
+
+        auto p = plan_query(QueryBuilder().filter(col("Quantity") > 25).aggregate({sum(col("Price")), max(col("Price")), avg(col("Price"))}).build(), schema);
+        check(p.agg_inputs.size() == 1, "identical aggregate inputs are evaluated once");
+        check(p.columns_used[2] && p.columns_used[3] && !p.columns_used[4], "scan reads only used columns");
+        check(p.explain(schema).find("TableScan[Quantity, Price] -> Filter") == 0, "explain: " + p.explain(schema));
+
+        PlannerOptions no_meta;
+        no_meta.metadata_count = false;
+        auto scan_count = plan_query(QueryBuilder().aggregate({count_star()}).build(), schema, no_meta);
+        check(scan_count.sink == SinkKind::UNGROUPED, "metadata COUNT rule can be disabled");
+        check(execute(scan_count, t).at(0, "COUNT(*)").i == 1000, "scanning COUNT(*) is correct");
+
+        auto top = run_query(QueryBuilder().group_by({col("Quantity")}).aggregate({count_star().as("n")})
+                                 .order_by({desc("n"), asc("Quantity")}).limit(3).build(), t);
+        check(top.rows.size() == 3, "LIMIT 3");
+        check(top.rows.size() == 3 && top.rows[0][1].i >= top.rows[1][1].i && top.rows[1][1].i >= top.rows[2][1].i,
+              "ORDER BY n DESC");
+
+        auto ids = run_query(QueryBuilder().filter(col("CategoryID") == 3).limit(5).build(), t);
+        check(ids.is_row_ids && ids.row_ids.size() == 5, "row-id result with LIMIT");
+        auto none = run_query(QueryBuilder().filter(E(1) > 2).aggregate({count_star(), sum(col("Price"))}).build(), t);
+        check(none.rows.size() == 1 && none.rows[0][0].i == 0 && none.rows[0][1].f == 0.0, "empty aggregate gives one row of zeros");
+        auto none_g = run_query(QueryBuilder().filter(E(false)).group_by({col("CategoryID")}).aggregate({count_star()}).build(), t);
+        check(none_g.rows.empty(), "empty GROUP BY gives no rows");
+
+        check(throws_bind_error([&] { (void)plan_query(QueryBuilder().filter(col("Price")).build(), schema); }), "non-BOOL filter rejected");
+        check(throws_bind_error([&] { (void)plan_query(QueryBuilder().group_by({col("Price")}).aggregate({count_star()}).build(), schema); }),
+              "GROUP BY float rejected");
+        check(throws_bind_error([&] { (void)plan_query(QueryBuilder().aggregate({count_star()}).order_by({asc("nope")}).build(), schema); }),
+              "ORDER BY unknown output rejected");
+        bool threw = false;
+        try { (void)execute(p, t, {0, 100}); } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, "vector size 0 rejected");
+        threw = false;
+        try { (void)execute(p, t, {MAX_VECTOR_SIZE + 1, 100}); } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, "vector size above 65536 rejected");
+    }
+
 } // namespace
 
 int main() {
     test_schema_and_chunks();
     test_binder();
     test_vectorized_expressions();
+    test_planner_and_results();
+    test_benchmark_queries();
+    test_determinism();
+    test_random_queries();
 
+    std::cout << "random queries skipped (did not bind): " << g_skipped << "/300\n";
     std::cout << (g_checks - g_failures) << "/" << g_checks << " checks passed\n";
     return g_failures == 0 ? 0 : 1;
 }

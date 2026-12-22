@@ -23,18 +23,6 @@ namespace pqe::execution::pipeline {
 
     namespace {
 
-        // Runs f(i) for every active position. Two loops so the dense case
-        // (no selection vector) is a plain counted loop the compiler can vectorize.
-        template <class F>
-        inline void for_each_active(SelView s, F&& f) {
-            if (!s.sel) {
-                for (std::size_t i = 0; i < s.n; ++i) f(i);
-            } else {
-                const sel_t* p = s.sel;
-                for (std::size_t k = 0; k < s.n; ++k) f(static_cast<std::size_t>(p[k]));
-            }
-        }
-
         // ----------------------------------------------------------- operators
         struct OpEq { template <class T> bool operator()(T a, T b) const noexcept { return a == b; } };
         struct OpNe { template <class T> bool operator()(T a, T b) const noexcept { return a != b; } };

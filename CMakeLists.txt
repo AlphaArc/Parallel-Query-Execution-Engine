@@ -112,6 +112,9 @@ add_library(pqe_core STATIC
     src/layer2_planner/expression.cpp
     src/layer2_planner/binder.cpp
     src/layer3_execution/pipeline/expression_executor.cpp
+    src/layer2_planner/logical_plan.cpp
+    src/layer2_planner/planner.cpp
+    src/layer3_execution/pipeline/executor.cpp
 )
 
 target_include_directories(pqe_core

@@ -1,0 +1,465 @@
+#include "pqe/layer3_execution/pipeline/executor.hpp"
+
+#include "pqe/layer3_execution/pipeline/expression_executor.hpp"
+
+#include <omp.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <iomanip>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <type_traits>
+#include <unordered_map>
+
+namespace pqe::execution::pipeline {
+
+    using query::AggKind;
+    using query::BoundAggregate;
+    using query::PhysicalPlan;
+    using query::SinkKind;
+    using query::Value;
+
+    namespace {
+
+        // ------------------------------------------------------ aggregate state
+        struct AggState {
+            std::int64_t count{0};
+            std::uint64_t isum{0};      // unsigned: wraps instead of overflowing (UB)
+            double fsum{0.0};
+            std::int64_t imin{std::numeric_limits<std::int64_t>::max()};
+            std::int64_t imax{std::numeric_limits<std::int64_t>::min()};
+            double fmin{std::numeric_limits<double>::infinity()};
+            double fmax{-std::numeric_limits<double>::infinity()};
+        };
+
+        void combine(AggState& into, const AggState& from) noexcept {
+            into.count += from.count;
+            into.isum += from.isum;
+            into.fsum += from.fsum;
+            into.imin = std::min(into.imin, from.imin);
+            into.imax = std::max(into.imax, from.imax);
+            into.fmin = std::min(into.fmin, from.fmin);
+            into.fmax = std::max(into.fmax, from.fmax);
+        }
+
+        Value finalize(const BoundAggregate& a, const AggState& s) {
+            const bool fp = a.output_type == LogicalType::FLOAT64;
+            switch (a.kind) {
+                case AggKind::COUNT_STAR:
+                case AggKind::COUNT:
+                    return Value::int64(s.count);
+                case AggKind::SUM:
+                    return fp ? Value::float64(s.fsum) : Value::int64(static_cast<std::int64_t>(s.isum));
+                case AggKind::MIN:
+                    if (s.count == 0) return fp ? Value::float64(0.0) : Value::int64(0);
+                    return fp ? Value::float64(s.fmin) : Value::int64(s.imin);
+                case AggKind::MAX:
+                    if (s.count == 0) return fp ? Value::float64(0.0) : Value::int64(0);
+                    return fp ? Value::float64(s.fmax) : Value::int64(s.imax);
+                case AggKind::AVG: {
+                    if (s.count == 0) return Value::float64(0.0);
+                    const double total = a.input_type == LogicalType::FLOAT64
+                                             ? s.fsum
+                                             : static_cast<double>(static_cast<std::int64_t>(s.isum));
+                    return Value::float64(total / static_cast<double>(s.count));
+                }
+            }
+            return Value{};
+        }
+
+        // Calls body(load) with a loader for a constant or a vector input, so
+        // the per-row loops do not branch on constness.
+        template <class T, class Body>
+        void with_input(const EvalVec& v, Body&& body) {
+            if (v.is_const) {
+                const T c = query::value_get<T>(v.constant);
+                body([c](std::size_t) { return c; });
+            } else {
+                const T* x = v.as<T>();
+                body([x](std::size_t i) { return x[i]; });
+            }
+        }
+
+        // Ungrouped update of one aggregate over the active rows of a vector.
+        // Each aggregate is its own tight loop over data that is still in L1.
+        template <class T>
+        void update_one(AggKind kind, const EvalVec& v, SelView s, AggState& st) {
+            st.count += static_cast<std::int64_t>(s.n);
+            if (kind == AggKind::COUNT_STAR || kind == AggKind::COUNT) return;
+            with_input<T>(v, [&](auto load) {
+                if constexpr (std::is_same_v<T, double>) {
+                    if (kind == AggKind::SUM || kind == AggKind::AVG) {
+                        double acc = st.fsum;
+                        for_each_active(s, [&](std::size_t i) { acc += load(i); });
+                        st.fsum = acc;
+                    } else if (kind == AggKind::MIN) {
+                        double m = st.fmin;
+                        for_each_active(s, [&](std::size_t i) { m = std::min(m, load(i)); });
+                        st.fmin = m;
+                    } else {
+                        double m = st.fmax;
+                        for_each_active(s, [&](std::size_t i) { m = std::max(m, load(i)); });
+                        st.fmax = m;
+                    }
+                } else {
+                    if (kind == AggKind::SUM || kind == AggKind::AVG) {
+                        std::uint64_t acc = st.isum;
+                        for_each_active(s, [&](std::size_t i) { acc += static_cast<std::uint64_t>(load(i)); });
+                        st.isum = acc;
+                    } else if (kind == AggKind::MIN) {
+                        std::int64_t m = st.imin;
+                        for_each_active(s, [&](std::size_t i) { m = std::min<std::int64_t>(m, load(i)); });
+                        st.imin = m;
+                    } else {
+                        std::int64_t m = st.imax;
+                        for_each_active(s, [&](std::size_t i) { m = std::max<std::int64_t>(m, load(i)); });
+                        st.imax = m;
+                    }
+                }
+            });
+        }
+
+        // Grouped update: row i goes to group gid[i].
+        template <class T>
+        void update_grouped(AggKind kind, const EvalVec& v, SelView s, const std::uint32_t* gid,
+                            AggState* states, std::size_t stride, std::size_t agg) {
+            auto at = [&](std::size_t i) -> AggState& { return states[static_cast<std::size_t>(gid[i]) * stride + agg]; };
+            with_input<T>(v, [&](auto load) {
+                if constexpr (std::is_same_v<T, double>) {
+                    if (kind == AggKind::SUM || kind == AggKind::AVG) {
+                        for_each_active(s, [&](std::size_t i) { auto& st = at(i); ++st.count; st.fsum += load(i); });
+                    } else if (kind == AggKind::MIN) {
+                        for_each_active(s, [&](std::size_t i) { auto& st = at(i); ++st.count; st.fmin = std::min(st.fmin, load(i)); });
+                    } else if (kind == AggKind::MAX) {
+                        for_each_active(s, [&](std::size_t i) { auto& st = at(i); ++st.count; st.fmax = std::max(st.fmax, load(i)); });
+                    } else {
+                        for_each_active(s, [&](std::size_t i) { ++at(i).count; });
+                    }
+                } else {
+                    if (kind == AggKind::SUM || kind == AggKind::AVG) {
+                        for_each_active(s, [&](std::size_t i) { auto& st = at(i); ++st.count; st.isum += static_cast<std::uint64_t>(load(i)); });
+                    } else if (kind == AggKind::MIN) {
+                        for_each_active(s, [&](std::size_t i) { auto& st = at(i); ++st.count; st.imin = std::min<std::int64_t>(st.imin, load(i)); });
+                    } else if (kind == AggKind::MAX) {
+                        for_each_active(s, [&](std::size_t i) { auto& st = at(i); ++st.count; st.imax = std::max<std::int64_t>(st.imax, load(i)); });
+                    } else {
+                        for_each_active(s, [&](std::size_t i) { ++at(i).count; });
+                    }
+                }
+            });
+        }
+
+        // ------------------------------------------------------------- group keys
+        using GroupKey = std::array<std::int64_t, query::MAX_GROUP_KEYS>;
+
+        struct GroupKeyHash {
+            std::size_t operator()(const GroupKey& k) const noexcept {
+                std::uint64_t h = 0x9E3779B97F4A7C15ull;
+                for (std::int64_t v : k) {
+                    std::uint64_t x = static_cast<std::uint64_t>(v) + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+                    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull;
+                    x ^= x >> 27; x *= 0x94D049BB133111EBull;
+                    x ^= x >> 31;
+                    h ^= x;
+                }
+                return static_cast<std::size_t>(h);
+            }
+        };
+
+        using GroupIndex = std::unordered_map<GroupKey, std::uint32_t, GroupKeyHash>;
+
+        struct GroupPartial {
+            std::vector<GroupKey> keys;
+            std::vector<AggState> states;   // keys.size() * num_aggregates
+        };
+
+        // ------------------------------------------------------- pipeline driver
+
+        // Calls sink.consume(local, chunk, sel, scratch) for each non-empty
+        // filtered vector of each morsel, with begin/end_morsel around them.
+        template <class Sink>
+        void run_pipeline(const PhysicalPlan& plan, const storage::ColumnarTable& table,
+                          const ExecOptions& opt, Sink& sink) {
+            const std::size_t n = table.row_count();
+            const std::size_t morsel = opt.morsel_size;
+            const std::size_t vs = opt.vector_size;
+            const auto num_morsels = static_cast<std::int64_t>((n + morsel - 1) / morsel);
+
+            #pragma omp parallel
+            {
+                ExprScratch scratch;
+                scratch.prepare(plan.num_slots, vs);
+                DataChunk chunk;
+                auto local = sink.make_local(vs);
+
+                #pragma omp for schedule(dynamic, 1)
+                for (std::int64_t m = 0; m < num_morsels; ++m) {
+                    const std::size_t begin = static_cast<std::size_t>(m) * morsel;
+                    const std::size_t end = std::min(n, begin + morsel);
+                    sink.begin_morsel(local);
+                    for (std::size_t v = begin; v < end; v += vs) {
+                        const std::size_t cnt = std::min(vs, end - v);
+                        load_chunk(table, plan.columns_used, static_cast<row_id_t>(v), cnt, chunk);
+                        SelView sel{nullptr, cnt};
+                        if (plan.filter) sel = select_rows(*plan.filter, chunk, sel, scratch);
+                        if (sel.n > 0) sink.consume(local, chunk, sel, scratch);
+                    }
+                    sink.end_morsel(local, static_cast<std::size_t>(m));
+                }
+            }
+        }
+
+        std::size_t morsel_count(const storage::ColumnarTable& t, const ExecOptions& o) {
+            return (t.row_count() + o.morsel_size - 1) / o.morsel_size;
+        }
+
+        // ------------------------------------------------------------------ sinks
+
+        struct RowIdSink {
+            std::vector<std::vector<row_id_t>> partials;
+
+            struct Local { std::vector<row_id_t> buf; };
+            Local make_local(std::size_t) const { return {}; }
+            void begin_morsel(Local& l) const { l.buf.clear(); }
+            void consume(Local& l, const DataChunk& c, SelView s, ExprScratch&) const {
+                for (std::size_t k = 0; k < s.n; ++k) l.buf.push_back(c.base_row + static_cast<row_id_t>(s[k]));
+            }
+            void end_morsel(Local& l, std::size_t m) { partials[m].assign(l.buf.begin(), l.buf.end()); }
+        };
+
+        struct UngroupedSink {
+            const PhysicalPlan& plan;
+            std::vector<std::vector<AggState>> partials;
+
+            struct Local { std::vector<AggState> states; std::vector<EvalVec> inputs; };
+            Local make_local(std::size_t) const {
+                return {std::vector<AggState>(plan.aggregates.size()), std::vector<EvalVec>(plan.agg_inputs.size())};
+            }
+            void begin_morsel(Local& l) const { std::fill(l.states.begin(), l.states.end(), AggState{}); }
+            void consume(Local& l, const DataChunk& c, SelView s, ExprScratch& scratch) const {
+                for (std::size_t i = 0; i < plan.agg_inputs.size(); ++i) {
+                    l.inputs[i] = evaluate(*plan.agg_inputs[i], c, s, scratch);
+                }
+                for (std::size_t a = 0; a < plan.aggregates.size(); ++a) {
+                    const auto& agg = plan.aggregates[a];
+                    if (agg.input < 0) {
+                        l.states[a].count += static_cast<std::int64_t>(s.n);
+                        continue;
+                    }
+                    const EvalVec& v = l.inputs[static_cast<std::size_t>(agg.input)];
+                    if (v.type == LogicalType::FLOAT64) update_one<double>(agg.kind, v, s, l.states[a]);
+                    else update_one<std::int64_t>(agg.kind, v, s, l.states[a]);
+                }
+            }
+            void end_morsel(Local& l, std::size_t m) { partials[m] = l.states; }
+        };
+
+        struct GroupedSink {
+            const PhysicalPlan& plan;
+            std::vector<GroupPartial> partials;
+
+            struct Local {
+                GroupIndex index;
+                GroupPartial current;
+                std::vector<std::uint32_t> gid;
+                std::vector<EvalVec> keys;
+                std::vector<EvalVec> inputs;
+            };
+            Local make_local(std::size_t vs) const {
+                Local l;
+                l.gid.resize(vs);
+                l.keys.resize(plan.group_keys.size());
+                l.inputs.resize(plan.agg_inputs.size());
+                return l;
+            }
+            void begin_morsel(Local& l) const {
+                l.index.clear();
+                l.current.keys.clear();
+                l.current.states.clear();
+            }
+            void consume(Local& l, const DataChunk& c, SelView s, ExprScratch& scratch) const {
+                const std::size_t nk = plan.group_keys.size();
+                const std::size_t na = plan.aggregates.size();
+                for (std::size_t k = 0; k < nk; ++k) l.keys[k] = evaluate(*plan.group_keys[k], c, s, scratch);
+                for (std::size_t i = 0; i < plan.agg_inputs.size(); ++i) {
+                    l.inputs[i] = evaluate(*plan.agg_inputs[i], c, s, scratch);
+                }
+
+                // Phase 1: group id per active row.
+                for_each_active(s, [&](std::size_t i) {
+                    GroupKey key{};
+                    for (std::size_t k = 0; k < nk; ++k) {
+                        key[k] = l.keys[k].is_const ? l.keys[k].constant.i : l.keys[k].as<std::int64_t>()[i];
+                    }
+                    auto [it, inserted] = l.index.try_emplace(key, static_cast<std::uint32_t>(l.current.keys.size()));
+                    if (inserted) {
+                        l.current.keys.push_back(key);
+                        l.current.states.resize(l.current.states.size() + na);
+                    }
+                    l.gid[i] = it->second;
+                });
+
+                // Phase 2: one pass per aggregate.
+                AggState* states = l.current.states.data();
+                for (std::size_t a = 0; a < na; ++a) {
+                    const auto& agg = plan.aggregates[a];
+                    if (agg.input < 0) {
+                        for_each_active(s, [&](std::size_t i) { ++states[static_cast<std::size_t>(l.gid[i]) * na + a].count; });
+                        continue;
+                    }
+                    const EvalVec& v = l.inputs[static_cast<std::size_t>(agg.input)];
+                    if (v.type == LogicalType::FLOAT64) update_grouped<double>(agg.kind, v, s, l.gid.data(), states, na, a);
+                    else update_grouped<std::int64_t>(agg.kind, v, s, l.gid.data(), states, na, a);
+                }
+            }
+            void end_morsel(Local& l, std::size_t m) { partials[m] = l.current; }
+        };
+
+        int compare_values(const Value& a, const Value& b) noexcept {
+            if (is_floating(a.type) || is_floating(b.type)) {
+                const double x = a.as_double(), y = b.as_double();
+                return x < y ? -1 : (y < x ? 1 : 0);
+            }
+            return a.i < b.i ? -1 : (b.i < a.i ? 1 : 0);
+        }
+
+        void apply_order_and_limit(const PhysicalPlan& plan, QueryResult& r) {
+            if (r.is_row_ids) {
+                if (!plan.order_by.empty() && !plan.order_by[0].ascending) std::reverse(r.row_ids.begin(), r.row_ids.end());
+                if (plan.limit && r.row_ids.size() > *plan.limit) r.row_ids.resize(*plan.limit);
+                return;
+            }
+            if (!plan.order_by.empty()) {
+                std::stable_sort(r.rows.begin(), r.rows.end(), [&](const auto& x, const auto& y) {
+                    for (const auto& k : plan.order_by) {
+                        const int c = compare_values(x[k.column], y[k.column]);
+                        if (c != 0) return k.ascending ? c < 0 : c > 0;
+                    }
+                    return false;
+                });
+            }
+            if (plan.limit && r.rows.size() > *plan.limit) r.rows.resize(*plan.limit);
+        }
+
+    } // namespace
+
+    QueryResult execute(const PhysicalPlan& plan, const storage::ColumnarTable& table, const ExecOptions& opt) {
+        if (opt.vector_size == 0 || opt.vector_size > MAX_VECTOR_SIZE) {
+            throw std::invalid_argument("vector size must be between 1 and " + std::to_string(MAX_VECTOR_SIZE));
+        }
+        if (opt.morsel_size == 0) throw std::invalid_argument("morsel size must be at least 1");
+
+        QueryResult r;
+        r.columns = plan.output;
+
+        switch (plan.sink) {
+            case SinkKind::METADATA_COUNT: {
+                std::vector<Value> row;
+                for (std::size_t i = 0; i < plan.aggregates.size(); ++i) {
+                    row.push_back(Value::int64(static_cast<std::int64_t>(table.row_count())));
+                }
+                r.rows.push_back(std::move(row));
+                break;
+            }
+            case SinkKind::ROW_IDS: {
+                RowIdSink sink;
+                sink.partials.resize(morsel_count(table, opt));
+                run_pipeline(plan, table, opt, sink);
+                std::size_t total = 0;
+                for (const auto& p : sink.partials) total += p.size();
+                r.row_ids.reserve(total);
+                for (const auto& p : sink.partials) r.row_ids.insert(r.row_ids.end(), p.begin(), p.end());
+                r.is_row_ids = true;
+                break;
+            }
+            case SinkKind::UNGROUPED: {
+                UngroupedSink sink{plan, {}};
+                sink.partials.assign(morsel_count(table, opt), std::vector<AggState>(plan.aggregates.size()));
+                run_pipeline(plan, table, opt, sink);
+                std::vector<AggState> total(plan.aggregates.size());
+                for (const auto& p : sink.partials) {
+                    for (std::size_t a = 0; a < total.size(); ++a) combine(total[a], p[a]);
+                }
+                std::vector<Value> row;
+                for (std::size_t a = 0; a < total.size(); ++a) row.push_back(finalize(plan.aggregates[a], total[a]));
+                r.rows.push_back(std::move(row));
+                break;
+            }
+            case SinkKind::GROUPED: {
+                GroupedSink sink{plan, {}};
+                sink.partials.resize(morsel_count(table, opt));
+                run_pipeline(plan, table, opt, sink);
+                const std::size_t na = plan.aggregates.size();
+                GroupIndex index;
+                std::vector<GroupKey> keys;
+                std::vector<AggState> states;
+                for (const auto& p : sink.partials) {          // morsel order
+                    for (std::size_t g = 0; g < p.keys.size(); ++g) {
+                        auto [it, inserted] = index.try_emplace(p.keys[g], static_cast<std::uint32_t>(keys.size()));
+                        if (inserted) {
+                            keys.push_back(p.keys[g]);
+                            states.resize(states.size() + na);
+                        }
+                        for (std::size_t a = 0; a < na; ++a) {
+                            combine(states[static_cast<std::size_t>(it->second) * na + a], p.states[g * na + a]);
+                        }
+                    }
+                }
+                for (std::size_t g = 0; g < keys.size(); ++g) {
+                    std::vector<Value> row;
+                    for (std::size_t k = 0; k < plan.group_keys.size(); ++k) {
+                        row.push_back(query::cast_value(Value::int64(keys[g][k]), plan.group_key_types[k]));
+                    }
+                    for (std::size_t a = 0; a < na; ++a) row.push_back(finalize(plan.aggregates[a], states[g * na + a]));
+                    r.rows.push_back(std::move(row));
+                }
+                break;
+            }
+        }
+
+        apply_order_and_limit(plan, r);
+        return r;
+    }
+
+    QueryResult run_query(const query::LogicalPlan& plan, const storage::ColumnarTable& table, const ExecOptions& options) {
+        return execute(query::plan_query(plan, storage::ColumnarTable::schema()), table, options);
+    }
+
+    const Value& QueryResult::at(std::size_t row, const std::string& name) const {
+        for (std::size_t c = 0; c < columns.size(); ++c) {
+            if (columns[c].name == name) return rows.at(row).at(c);
+        }
+        throw std::out_of_range("no output column named '" + name + "'");
+    }
+
+    std::string QueryResult::to_string(std::size_t max_rows) const {
+        std::ostringstream os;
+        if (is_row_ids) {
+            os << row_ids.size() << " matching row ids";
+            if (!row_ids.empty()) {
+                os << ": ";
+                for (std::size_t i = 0; i < std::min(row_ids.size(), max_rows); ++i) os << (i ? ", " : "") << row_ids[i];
+                if (row_ids.size() > max_rows) os << ", ...";
+            }
+            os << "\n";
+            return os.str();
+        }
+        for (std::size_t c = 0; c < columns.size(); ++c) os << (c ? " | " : "") << columns[c].name;
+        os << "\n";
+        for (std::size_t r = 0; r < std::min(rows.size(), max_rows); ++r) {
+            for (std::size_t c = 0; c < rows[r].size(); ++c) {
+                os << (c ? " | " : "");
+                const Value& v = rows[r][c];
+                if (is_floating(v.type)) os << std::fixed << std::setprecision(2) << v.f;
+                else os << v.to_string();
+            }
+            os << "\n";
+        }
+        if (rows.size() > max_rows) os << "... (" << rows.size() << " rows)\n";
+        return os.str();
+    }
+
+} // namespace pqe::execution::pipeline

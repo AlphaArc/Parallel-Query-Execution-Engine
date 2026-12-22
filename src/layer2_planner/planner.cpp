@@ -1,0 +1,163 @@
+#include "pqe/layer2_planner/planner.hpp"
+
+#include <string>
+
+namespace pqe::query {
+
+    namespace {
+
+        bool iequals(const std::string& a, const std::string& b) {
+            if (a.size() != b.size()) return false;
+            for (std::size_t i = 0; i < a.size(); ++i) {
+                char x = a[i], y = b[i];
+                if (x >= 'A' && x <= 'Z') x = static_cast<char>(x - 'A' + 'a');
+                if (y >= 'A' && y <= 'Z') y = static_cast<char>(y - 'A' + 'a');
+                if (x != y) return false;
+            }
+            return true;
+        }
+
+        std::string key_name(const ExprPtr& unbound, const ExprPtr& bound) {
+            // A plain column keeps its schema name; anything else uses its text.
+            if (bound->kind == ExprKind::COLUMN) return bound->column_name;
+            if (bound->kind == ExprKind::CAST && bound->children[0]->kind == ExprKind::COLUMN) {
+                return bound->children[0]->column_name;
+            }
+            return unbound->to_string();
+        }
+
+    } // namespace
+
+    PhysicalPlan plan_query(const LogicalPlan& plan, const storage::Schema& schema, const PlannerOptions& options) {
+        PhysicalPlan p;
+        Binder binder(schema);
+
+        if (plan.filter) {
+            p.filter = binder.bind(plan.filter);
+            if (p.filter->type != LogicalType::BOOL) {
+                throw BindError("filter must be a BOOL expression, got " + std::string(type_name(p.filter->type)) +
+                                ": " + plan.filter->to_string());
+            }
+            // A filter that folded to TRUE is no filter.
+            if (p.filter->kind == ExprKind::LITERAL && p.filter->literal.i != 0) p.filter = nullptr;
+        }
+
+        if (!plan.is_aggregate()) {
+            p.sink = SinkKind::ROW_IDS;
+            p.output.push_back({"row_id", LogicalType::INT64});
+        } else {
+            if (plan.group_by.size() > MAX_GROUP_KEYS) {
+                throw BindError("at most " + std::to_string(MAX_GROUP_KEYS) + " GROUP BY keys are supported");
+            }
+            for (const auto& key : plan.group_by) {
+                const ExprPtr bound = binder.bind(key);
+                if (is_floating(bound->type)) {
+                    throw BindError("GROUP BY on a floating-point expression is not supported: " + key->to_string());
+                }
+                p.group_key_types.push_back(bound->type);
+                p.group_keys.push_back(binder.bind(cast(E(key), LogicalType::INT64)));
+                p.output.push_back({key_name(key, bound), bound->type});
+            }
+
+            std::vector<std::string> input_text;   // unbound text, for deduplication
+            for (const auto& a : plan.aggregates) {
+                BoundAggregate ba;
+                ba.kind = a.kind;
+                ba.name = a.name;
+                if (a.kind == AggKind::COUNT_STAR || a.kind == AggKind::COUNT) {
+                    if (a.arg) (void)binder.bind(a.arg);   // validate the argument; no NULLs, so it is not evaluated
+                    ba.output_type = LogicalType::INT64;
+                } else {
+                    if (!a.arg) throw BindError(std::string(agg_name(a.kind)) + " needs an argument");
+                    const ExprPtr probe = binder.bind(a.arg);
+                    if (!is_numeric(probe->type) && probe->type != LogicalType::BOOL) {
+                        throw BindError(std::string(agg_name(a.kind)) + " needs a numeric argument: " + a.name);
+                    }
+                    const LogicalType acc = is_floating(probe->type) ? LogicalType::FLOAT64 : LogicalType::INT64;
+                    const std::string text = a.arg->to_string() + "::" + std::string(type_name(acc));
+                    int idx = -1;
+                    for (std::size_t i = 0; i < input_text.size(); ++i) {
+                        if (input_text[i] == text) idx = static_cast<int>(i);
+                    }
+                    if (idx < 0) {
+                        idx = static_cast<int>(p.agg_inputs.size());
+                        p.agg_inputs.push_back(binder.bind(cast(E(a.arg), acc)));
+                        input_text.push_back(text);
+                    }
+                    ba.input = idx;
+                    ba.input_type = acc;
+                    ba.output_type = a.kind == AggKind::AVG ? LogicalType::FLOAT64 : acc;
+                }
+                p.output.push_back({ba.name, ba.output_type});
+                p.aggregates.push_back(std::move(ba));
+            }
+
+            if (p.group_keys.empty()) {
+                p.sink = SinkKind::UNGROUPED;
+                bool only_counts = !p.aggregates.empty();
+                for (const auto& a : p.aggregates) {
+                    only_counts = only_counts && (a.kind == AggKind::COUNT_STAR || a.kind == AggKind::COUNT);
+                }
+                if (only_counts && !p.filter && options.metadata_count) p.sink = SinkKind::METADATA_COUNT;
+            } else {
+                p.sink = SinkKind::GROUPED;
+            }
+        }
+
+        for (const auto& k : plan.order_by) {
+            std::optional<std::size_t> idx;
+            for (std::size_t i = 0; i < p.output.size(); ++i) {
+                if (iequals(p.output[i].name, k.column)) { idx = i; break; }
+            }
+            if (!idx) {
+                std::string names;
+                for (std::size_t i = 0; i < p.output.size(); ++i) names += (i ? ", " : "") + p.output[i].name;
+                throw BindError("ORDER BY column '" + k.column + "' is not an output column (" + names + ")");
+            }
+            p.order_by.push_back({*idx, k.ascending});
+        }
+        p.limit = plan.limit;
+
+        p.num_slots = binder.num_slots();
+        p.columns_used = binder.columns_used();
+        return p;
+    }
+
+    std::string PhysicalPlan::explain(const storage::Schema& schema) const {
+        std::string out;
+        if (sink == SinkKind::METADATA_COUNT) {
+            out = "MetadataCount (no scan)";
+        } else {
+            out = "TableScan[";
+            bool first = true;
+            for (std::size_t c = 0; c < columns_used.size(); ++c) {
+                if (!columns_used[c]) continue;
+                out += (first ? "" : ", ") + schema[c].name;
+                first = false;
+            }
+            out += "]";
+            if (filter) out += " -> Filter " + filter->to_string();
+            switch (sink) {
+                case SinkKind::ROW_IDS:   out += " -> RowIds"; break;
+                case SinkKind::UNGROUPED: out += " -> UngroupedAggregate"; break;
+                case SinkKind::GROUPED:   out += " -> HashAggregate"; break;
+                case SinkKind::METADATA_COUNT: break;
+            }
+        }
+        if (sink != SinkKind::ROW_IDS) {
+            out += " [";
+            for (std::size_t i = 0; i < output.size(); ++i) out += (i ? ", " : "") + output[i].name;
+            out += "]";
+        }
+        if (!order_by.empty()) {
+            out += " -> OrderBy[";
+            for (std::size_t i = 0; i < order_by.size(); ++i) {
+                out += (i ? ", " : "") + output[order_by[i].column].name + (order_by[i].ascending ? "" : " DESC");
+            }
+            out += "]";
+        }
+        if (limit) out += " -> Limit " + std::to_string(*limit);
+        return out;
+    }
+
+} // namespace pqe::query
