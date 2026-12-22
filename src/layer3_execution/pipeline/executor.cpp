@@ -171,6 +171,80 @@ namespace pqe::execution::pipeline {
 
         using GroupIndex = std::unordered_map<GroupKey, std::uint32_t, GroupKeyHash>;
 
+        // Flat open-addressing (linear probing) table from group key to group
+        // id, used on the per-row hot path. Unlike std::unordered_map it does
+        // not allocate a node per group or chase pointers, and it hashes only
+        // the keys in use. Cleared in O(groups) between morsels.
+        class GroupTable {
+        public:
+            explicit GroupTable(std::size_t num_keys = 1) : nk_(num_keys) { rebuild(16); }
+
+            void clear() noexcept {
+                for (std::uint32_t slot : used_) gid_[slot] = kEmpty;
+                used_.clear();
+            }
+
+            // Group id of `key`; assigns `next_id` (and sets inserted) if new.
+            std::uint32_t find_or_insert(const GroupKey& key, std::uint32_t next_id, bool& inserted) {
+                std::size_t i = hash(key) & mask_;
+                while (true) {
+                    const std::uint32_t g = gid_[i];
+                    if (g == kEmpty) break;
+                    if (equal(keys_[i], key)) { inserted = false; return g; }
+                    i = (i + 1) & mask_;
+                }
+                inserted = true;
+                if ((used_.size() + 1) * 2 > gid_.size()) {      // keep load factor <= 1/2
+                    grow();
+                    return insert_new(key, next_id);
+                }
+                gid_[i] = next_id;
+                keys_[i] = key;
+                used_.push_back(static_cast<std::uint32_t>(i));
+                return next_id;
+            }
+
+        private:
+            static constexpr std::uint32_t kEmpty = 0xFFFFFFFFu;
+
+            std::size_t hash(const GroupKey& k) const noexcept {
+                std::uint64_t h = 0;
+                for (std::size_t j = 0; j < nk_; ++j) h = (h ^ static_cast<std::uint64_t>(k[j])) * 0x9E3779B97F4A7C15ull;
+                return static_cast<std::size_t>(h ^ (h >> 29));
+            }
+            bool equal(const GroupKey& a, const GroupKey& b) const noexcept {
+                for (std::size_t j = 0; j < nk_; ++j) if (a[j] != b[j]) return false;
+                return true;
+            }
+            std::uint32_t insert_new(const GroupKey& key, std::uint32_t id) {
+                std::size_t i = hash(key) & mask_;
+                while (gid_[i] != kEmpty) i = (i + 1) & mask_;
+                gid_[i] = id;
+                keys_[i] = key;
+                used_.push_back(static_cast<std::uint32_t>(i));
+                return id;
+            }
+            void rebuild(std::size_t capacity) {
+                gid_.assign(capacity, kEmpty);
+                keys_.assign(capacity, GroupKey{});
+                mask_ = capacity - 1;
+                used_.clear();
+            }
+            void grow() {
+                std::vector<std::pair<GroupKey, std::uint32_t>> entries;
+                entries.reserve(used_.size());
+                for (std::uint32_t slot : used_) entries.emplace_back(keys_[slot], gid_[slot]);
+                rebuild(gid_.size() * 2);
+                for (const auto& [k, g] : entries) (void)insert_new(k, g);
+            }
+
+            std::size_t nk_;
+            std::vector<std::uint32_t> gid_;
+            std::vector<GroupKey> keys_;
+            std::vector<std::uint32_t> used_;
+            std::size_t mask_{0};
+        };
+
         struct GroupPartial {
             std::vector<GroupKey> keys;
             std::vector<AggState> states;   // keys.size() * num_aggregates
@@ -260,9 +334,13 @@ namespace pqe::execution::pipeline {
         struct GroupedSink {
             const PhysicalPlan& plan;
             std::vector<GroupPartial> partials;
+            bool dense{false};    // single integer key, dense lookup enabled
+
+            static constexpr std::uint32_t kNoGroup = 0xFFFFFFFFu;
 
             struct Local {
-                GroupIndex index;
+                GroupTable index;
+                std::vector<std::uint32_t> dense;   // key -> group id for small keys
                 GroupPartial current;
                 std::vector<std::uint32_t> gid;
                 std::vector<EvalVec> keys;
@@ -270,12 +348,19 @@ namespace pqe::execution::pipeline {
             };
             Local make_local(std::size_t vs) const {
                 Local l;
+                l.index = GroupTable(plan.group_keys.size());
+                if (dense) l.dense.assign(DENSE_GROUP_LIMIT, kNoGroup);
                 l.gid.resize(vs);
                 l.keys.resize(plan.group_keys.size());
                 l.inputs.resize(plan.agg_inputs.size());
                 return l;
             }
             void begin_morsel(Local& l) const {
+                if (dense) {
+                    for (const auto& k : l.current.keys) {
+                        if (static_cast<std::uint64_t>(k[0]) < DENSE_GROUP_LIMIT) l.dense[static_cast<std::size_t>(k[0])] = kNoGroup;
+                    }
+                }
                 l.index.clear();
                 l.current.keys.clear();
                 l.current.states.clear();
@@ -288,18 +373,43 @@ namespace pqe::execution::pipeline {
                     l.inputs[i] = evaluate(*plan.agg_inputs[i], c, s, scratch);
                 }
 
+                auto new_group = [&](const GroupKey& key) {
+                    const auto g = static_cast<std::uint32_t>(l.current.keys.size());
+                    l.current.keys.push_back(key);
+                    l.current.states.resize(l.current.states.size() + na);
+                    return g;
+                };
+
                 // Phase 1: group id per active row.
-                for_each_active(s, [&](std::size_t i) {
+                if (dense) {
+                    const EvalVec& kv = l.keys[0];
+                    with_input<std::int64_t>(kv, [&](auto load) {
+                        for_each_active(s, [&](std::size_t i) {
+                            const std::int64_t k = load(i);
+                            std::uint32_t g;
+                            if (static_cast<std::uint64_t>(k) < DENSE_GROUP_LIMIT) {
+                                g = l.dense[static_cast<std::size_t>(k)];
+                                if (g == kNoGroup) {
+                                    g = new_group(GroupKey{k});
+                                    l.dense[static_cast<std::size_t>(k)] = g;
+                                }
+                            } else {
+                                bool inserted = false;
+                                g = l.index.find_or_insert(GroupKey{k}, static_cast<std::uint32_t>(l.current.keys.size()), inserted);
+                                if (inserted) (void)new_group(GroupKey{k});
+                            }
+                            l.gid[i] = g;
+                        });
+                    });
+                } else for_each_active(s, [&](std::size_t i) {
                     GroupKey key{};
                     for (std::size_t k = 0; k < nk; ++k) {
                         key[k] = l.keys[k].is_const ? l.keys[k].constant.i : l.keys[k].as<std::int64_t>()[i];
                     }
-                    auto [it, inserted] = l.index.try_emplace(key, static_cast<std::uint32_t>(l.current.keys.size()));
-                    if (inserted) {
-                        l.current.keys.push_back(key);
-                        l.current.states.resize(l.current.states.size() + na);
-                    }
-                    l.gid[i] = it->second;
+                    bool inserted = false;
+                    const std::uint32_t g = l.index.find_or_insert(key, static_cast<std::uint32_t>(l.current.keys.size()), inserted);
+                    if (inserted) (void)new_group(key);
+                    l.gid[i] = g;
                 });
 
                 // Phase 2: one pass per aggregate.
@@ -389,7 +499,7 @@ namespace pqe::execution::pipeline {
                 break;
             }
             case SinkKind::GROUPED: {
-                GroupedSink sink{plan, {}};
+                GroupedSink sink{plan, {}, opt.dense_group_keys && plan.group_keys.size() == 1};
                 sink.partials.resize(morsel_count(table, opt));
                 run_pipeline(plan, table, opt, sink);
                 const std::size_t na = plan.aggregates.size();

@@ -403,6 +403,11 @@ namespace {
         run_benchmark_equivalence(tiny, 4, {1, 3});
         run_benchmark_equivalence(tiny, 4, {});
         run_benchmark_equivalence(empty, 4, {});
+        ExecOptions hashed;
+        hashed.dense_group_keys = false;
+        run_benchmark_equivalence(big, 4, hashed);
+        hashed.morsel_size = 3333;
+        run_benchmark_equivalence(big, 8, hashed);
     }
 
     // Floating-point sums must be bit-identical across thread counts.
@@ -439,6 +444,7 @@ namespace {
                 static const char* key_cols[] = {"CategoryID", "Quantity"};
                 keys.push_back(col(key_cols[gen.pick(2)]));
                 if (iter % 5 == 0) keys.push_back(col("CategoryID") * 2 - 1);
+                if (iter % 7 == 0) keys = {col("Quantity") * 200 - 5000};   // negative and >= 4096: hash fallback
                 qb.group_by(keys);
             }
             std::vector<AggSpec> aggs;
@@ -456,7 +462,8 @@ namespace {
 
             PhysicalPlan plan;
             try { plan = plan_query(lp, schema); } catch (const BindError&) { ++g_skipped; continue; }
-            const ExecOptions opt{static_cast<std::size_t>(1 + gen.pick(3000)), static_cast<std::size_t>(1 + gen.pick(2000))};
+            ExecOptions opt{static_cast<std::size_t>(1 + gen.pick(3000)), static_cast<std::size_t>(1 + gen.pick(2000))};
+            opt.dense_group_keys = iter % 2 == 0;
             const QueryResult got = execute(plan, t, opt);
 
             // Reference: evaluate every row with the scalar evaluator.

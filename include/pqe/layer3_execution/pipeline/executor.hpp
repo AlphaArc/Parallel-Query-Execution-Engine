@@ -24,7 +24,12 @@ namespace pqe::execution::pipeline {
     struct ExecOptions {
         std::size_t vector_size{DEFAULT_VECTOR_SIZE};   // 1 .. MAX_VECTOR_SIZE
         std::size_t morsel_size{DEFAULT_MORSEL_SIZE};
+        // GROUP BY on one integer key: look keys in [0, DENSE_GROUP_LIMIT)
+        // up in a direct array (16 KiB, stays in L1) instead of hashing them.
+        bool dense_group_keys{true};
     };
+
+    inline constexpr std::size_t DENSE_GROUP_LIMIT = 4096;
 
     struct QueryResult {
         std::vector<query::OutputColumn> columns;
