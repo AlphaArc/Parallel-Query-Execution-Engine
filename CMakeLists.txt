@@ -109,6 +109,9 @@ add_library(pqe_core STATIC
     src/layer3_execution/parallel/omp_filter.cpp
     src/layer3_execution/parallel/omp_aggregator.cpp
     src/layer3_execution/parallel/omp_group_by.cpp
+    src/layer2_planner/expression.cpp
+    src/layer2_planner/binder.cpp
+    src/layer3_execution/pipeline/expression_executor.cpp
 )
 
 target_include_directories(pqe_core
