@@ -110,7 +110,7 @@ sudo apt update
 sudo apt install build-essential cmake python3 python3-pip libomp-dev
 ```
 
-**macOS** (via Homebrew):
+**macOS** (via Homebrew; builds have worked but macOS is not tested in CI):
 ```bash
 brew install cmake python gcc libomp
 ```
@@ -166,7 +166,7 @@ cmake --build build --config Release
 
 *Executable Output*: `build/bin/pqe_engine.exe` (or `build/bin/pqe_engine` on POSIX systems; `build/bin/Release/` with Visual Studio).
 
-**Tests**: `ctest --test-dir build -C Release --output-on-failure` runs `correctness_test`, which checks every parallel and SIMD operator against the sequential reference on a synthetic 1M-row table at 1, 4 and 8 threads and several morsel sizes. CI (`.github/workflows/ci.yml`) runs it on Linux x86-64, Linux ARM64, macOS ARM64 and Windows MSVC.
+**Tests**: `ctest --test-dir build -C Release --output-on-failure` runs two suites: `correctness_test`, which checks every parallel and SIMD operator against the sequential reference on a synthetic 1M-row table at 1, 4 and 8 threads and several morsel sizes, and `query_layer_test`, which checks the generic query engine against the same operators and a row-by-row reference. CI (`.github/workflows/ci.yml`) runs both on Linux x86-64 (AVX2), Linux ARM64 (NEON) and Windows MSVC (AVX2).
 
 ---
 
@@ -189,9 +189,36 @@ Execute the query engine with configurable dataset paths, morsel chunk sizes, in
 | `-m, --morsel-size <rows>` | Rows per morsel for every parallel operator (default 100000). |
 | `-r, --repeat <n>` / `-w, --warmup <n>` | Timed runs per query (median reported, default 5) and untimed warm-up runs (default 1). |
 | `-i, --inspect <n>` | Print the first n rows (default 5). |
+| `--engine fused\|generic\|both` | `fused` (default): the hand-written kernels. `generic`: the vectorized query engine (below). `both`: run both and print generic/fused ratios. |
+| `--vector-size <rows>` | Rows per vector in the generic engine, 1-65536 (default 2048). |
+| `--no-dense-groups` | Generic GROUP BY always hashes keys (disables the direct-array path for small integer keys). |
+| `--explain` | Print the generic engine's plan for each query. |
 | `--no-queries` | Load the data only. |
 
 In the parallel report, **T1 is the same parallel code run on one thread**, so speedup and efficiency measure thread scaling only. The scalar single-threaded reference (different algorithms: hash-map GROUP BY, non-SIMD filters) is printed as `Scalar Seq Ref`. Q1 is answered from the row count (no scan) and is excluded from comparisons.
+
+#### Generic query engine
+
+Besides the hand-written kernels, PQE has a small query engine: queries are built with a C++ API, bound and type-checked against the table schema, and run by a vectorized interpreter on the same morsel-driven OpenMP scheduler. Design: [`docs/design/query-layer.md`](docs/design/query-layer.md).
+
+```cpp
+using namespace pqe::query;
+auto plan = QueryBuilder()
+                .filter(col("Quantity") > 25)
+                .group_by({col("CategoryID")})
+                .aggregate({count_star(), sum(col("Quantity")), avg(col("Price"))})
+                .order_by({asc("CategoryID")})
+                .build();
+auto result = pqe::execution::pipeline::run_query(plan, table);
+std::cout << result.to_string();
+```
+
+- Filters: comparisons, `AND` / `OR` / `NOT`, arithmetic, `cast(...)`. Aggregates: `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`; GROUP BY up to 4 integer keys; ORDER BY and LIMIT on the result.
+- Each morsel is processed in vectors of 2048 rows (8 KiB per column, so it stays in L1). Type and operator dispatch happens once per vector, not per row.
+- Results are deterministic: partial results are combined in morsel order, so floating-point sums are bit-identical at any thread count.
+- `tests/query_layer_test.cpp` checks Q1-Q10 against the sequential operators, and random expressions and queries against a scalar reference.
+
+`scripts/run_vector_size_sweep.py` measures the generic engine against the hand-written kernels across vector sizes. Results from one machine: [`docs/results/2026-12-23-vector-size-sweep.md`](docs/results/2026-12-23-vector-size-sweep.md).
 
 ---
 

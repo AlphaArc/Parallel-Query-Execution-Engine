@@ -39,6 +39,37 @@ namespace pqe::storage {
         store_region_.emplace_back(region);
     }
 
+    const Schema& ColumnarTable::schema() {
+        static const Schema s({
+            {"TransactionID", LogicalType::INT32},
+            {"CustomerID",    LogicalType::INT32},
+            {"Quantity",      LogicalType::INT32},
+            {"Price",         LogicalType::FLOAT32},
+            {"Discount",      LogicalType::FLOAT32},
+            {"CategoryID",    LogicalType::INT32},
+        });
+        return s;
+    }
+
+    namespace {
+        template <class T>
+        ColumnView view_of(const std::vector<T>& v) noexcept {
+            return ColumnView{logical_type_of_v<T>, reinterpret_cast<const std::byte*>(v.data()), v.size()};
+        }
+    }
+
+    ColumnView ColumnarTable::column(std::size_t idx) const noexcept {
+        switch (idx) {
+            case 0: return view_of(transaction_id_);
+            case 1: return view_of(customer_id_);
+            case 2: return view_of(quantity_);
+            case 3: return view_of(price_);
+            case 4: return view_of(discount_);
+            case 5: return view_of(category_id_);
+            default: return ColumnView{};
+        }
+    }
+
     SalesRecordView ColumnarTable::get_row(row_id_t row_idx) const {
         if (row_idx >= row_count()) {
             throw std::out_of_range("Row index out of range in ColumnarTable");

@@ -2,11 +2,14 @@
 
 #include "pqe/common/types.hpp"
 #include "pqe/layer1_storage/mmap_reader.hpp"
+#include "pqe/layer1_storage/schema.hpp"
 
 #include <vector>
 #include <string>
 #include <cstdint>
+#include <optional>
 #include <span>
+#include <string_view>
 
 namespace pqe::storage {
 
@@ -40,6 +43,19 @@ namespace pqe::storage {
         [[nodiscard]] std::span<const float> discounts() const noexcept { return discount_; }
         [[nodiscard]] std::span<const std::int32_t> category_ids() const noexcept { return category_id_; }
         [[nodiscard]] const std::vector<std::string>& store_regions() const noexcept { return store_region_; }
+
+        // Schema of the numeric columns, in this order: TransactionID,
+        // CustomerID, Quantity, Price, Discount, CategoryID. StoreRegion
+        // (strings) is not part of the generic schema yet.
+        [[nodiscard]] static const Schema& schema();
+
+        // Case-insensitive column lookup by name.
+        [[nodiscard]] static std::optional<std::size_t> column_index(std::string_view name) {
+            return schema().find(name);
+        }
+
+        // Untyped view of column `idx` (an index into schema()).
+        [[nodiscard]] ColumnView column(std::size_t idx) const noexcept;
 
         // Returns a view of a single row
         [[nodiscard]] SalesRecordView get_row(row_id_t row_idx) const;

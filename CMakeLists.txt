@@ -109,6 +109,12 @@ add_library(pqe_core STATIC
     src/layer3_execution/parallel/omp_filter.cpp
     src/layer3_execution/parallel/omp_aggregator.cpp
     src/layer3_execution/parallel/omp_group_by.cpp
+    src/layer2_planner/expression.cpp
+    src/layer2_planner/binder.cpp
+    src/layer3_execution/pipeline/expression_executor.cpp
+    src/layer2_planner/logical_plan.cpp
+    src/layer2_planner/planner.cpp
+    src/layer3_execution/pipeline/executor.cpp
 )
 
 target_include_directories(pqe_core
@@ -157,4 +163,12 @@ if(BUILD_TESTING)
         target_link_libraries(correctness_test PRIVATE OpenMP::OpenMP_CXX)
     endif()
     add_test(NAME correctness COMMAND correctness_test)
+
+    add_executable(query_layer_test tests/query_layer_test.cpp)
+    target_compile_options(query_layer_test PRIVATE ${PQE_WARNING_FLAGS})
+    target_link_libraries(query_layer_test PRIVATE pqe_core pqe_storage)
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(query_layer_test PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+    add_test(NAME query_layer COMMAND query_layer_test)
 endif()
