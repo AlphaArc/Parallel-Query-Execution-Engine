@@ -70,16 +70,19 @@ namespace pqe::storage {
     }
 
     namespace {
+        constexpr std::string_view kExpectedHeader =
+            "TransactionID,CustomerID,Quantity,Price,Discount,CategoryID,StoreRegion";
+
         // Fast helper to parse integer via std::from_chars
         inline bool parse_int(const char* start, const char* end, std::int32_t& out) {
             auto [ptr, ec] = std::from_chars(start, end, out);
-            return ec == std::errc();
+            return ec == std::errc() && ptr == end;
         }
 
         // Fast helper to parse float via std::from_chars
         inline bool parse_float(const char* start, const char* end, float& out) {
             auto [ptr, ec] = std::from_chars(start, end, out);
-            return ec == std::errc();
+            return ec == std::errc() && ptr == end;
         }
     }
 
@@ -96,13 +99,32 @@ namespace pqe::storage {
         const std::size_t estimated_rows = reader.size() / 55 + 1000;
         reserve(estimated_rows);
 
-        // Skip header line
+        // Validate the header: the parser maps fields by position, so a file
+        // with a different layout (e.g. the raw 16-column TPC-H lineitem
+        // export) would otherwise load "successfully" with every column wrong.
+        const char* header_start = ptr;
         while (ptr < end && *ptr != '\n') {
             ++ptr;
+        }
+        std::string_view header(header_start, static_cast<std::size_t>(ptr - header_start));
+        if (!header.empty() && header.back() == '\r') {
+            header.remove_suffix(1);
+        }
+        if (header.size() >= 3 && header.substr(0, 3) == "\xEF\xBB\xBF") {
+            header.remove_prefix(3); // UTF-8 byte-order mark
+        }
+        if (header != kExpectedHeader) {
+            std::cerr << "[ERROR] Unexpected CSV header.\n"
+                      << "  expected: " << kExpectedHeader << "\n"
+                      << "  found:    " << header << "\n";
+            return false;
         }
         if (ptr < end && *ptr == '\n') {
             ++ptr;
         }
+
+        std::size_t line_number = 1;
+        std::size_t rejected = 0;
 
         // Fast zero-copy line and token scanning
         while (ptr < end) {
@@ -112,6 +134,7 @@ namespace pqe::storage {
             }
 
             const char* line_start = ptr;
+            ++line_number;
             while (ptr < end && *ptr != '\n') {
                 ++ptr;
             }
@@ -136,16 +159,17 @@ namespace pqe::storage {
             float discount = 0.0f;
             std::int32_t cat_id = 0;
             std::string_view region{};
+            bool ok = true;
 
             while (cursor <= line_end) {
                 if (cursor == line_end || *cursor == ',') {
                     switch (field_index) {
-                        case 0: parse_int(token_start, cursor, tx_id); break;
-                        case 1: parse_int(token_start, cursor, cust_id); break;
-                        case 2: parse_int(token_start, cursor, qty); break;
-                        case 3: parse_float(token_start, cursor, price); break;
-                        case 4: parse_float(token_start, cursor, discount); break;
-                        case 5: parse_int(token_start, cursor, cat_id); break;
+                        case 0: ok &= parse_int(token_start, cursor, tx_id); break;
+                        case 1: ok &= parse_int(token_start, cursor, cust_id); break;
+                        case 2: ok &= parse_int(token_start, cursor, qty); break;
+                        case 3: ok &= parse_float(token_start, cursor, price); break;
+                        case 4: ok &= parse_float(token_start, cursor, discount); break;
+                        case 5: ok &= parse_int(token_start, cursor, cat_id); break;
                         case 6: region = std::string_view(token_start, static_cast<std::size_t>(cursor - token_start)); break;
                         default: break;
                     }
@@ -155,11 +179,21 @@ namespace pqe::storage {
                 ++cursor;
             }
 
-            if (field_index >= 7) {
+            if (ok && field_index == 7) {
                 push_back(tx_id, cust_id, qty, price, discount, cat_id, region);
+            } else {
+                if (rejected < 5) {
+                    std::cerr << "[ERROR] Malformed CSV row at line " << line_number << ": "
+                              << std::string_view(line_start, static_cast<std::size_t>(line_end - line_start)) << "\n";
+                }
+                ++rejected;
             }
         }
 
+        if (rejected > 0) {
+            std::cerr << "[ERROR] " << rejected << " malformed row(s) rejected; refusing to run on partial data.\n";
+            return false;
+        }
         return true;
     }
 

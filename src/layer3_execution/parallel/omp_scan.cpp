@@ -5,11 +5,11 @@
 
 namespace pqe::execution::parallel {
 
-    OmpScan::OmpScan(const storage::ColumnarTable& table) noexcept
-        : table_(table) {}
+    OmpScan::OmpScan(const storage::ColumnarTable& table, std::size_t morsel_size) noexcept
+        : table_(table), morsel_size_(morsel_size == 0 ? pqe::DEFAULT_MORSEL_SIZE : morsel_size) {}
 
     void OmpScan::for_each(const std::function<void(row_id_t)>& callback) const {
-        storage::MorselAllocator allocator(table_.row_count(), pqe::DEFAULT_MORSEL_SIZE);
+        storage::MorselAllocator allocator(table_.row_count(), morsel_size_);
 
         #pragma omp parallel
         {

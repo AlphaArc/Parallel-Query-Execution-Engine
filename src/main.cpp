@@ -14,13 +14,33 @@
 #include "pqe/layer5_telemetry/speedup_calculator.hpp"
 #include <omp.h>
 
+#include <algorithm>
+#include <functional>
+#include <memory>
 #include <iostream>
 #include <iomanip>
 #include <string_view>
 #include <vector>
 #include <chrono>
 
+#ifndef PQE_BUILD_TYPE
+#define PQE_BUILD_TYPE "unknown"
+#endif
+
 namespace {
+    // True when the compiler optimised this binary. GCC and Clang define
+    // __OPTIMIZE__ at -O1 and above; for MSVC rely on the CMake build type.
+    constexpr bool optimised_build() {
+#if defined(__OPTIMIZE__)
+        return true;
+#elif defined(_MSC_VER)
+        return std::string_view(PQE_BUILD_TYPE) == "Release" || std::string_view(PQE_BUILD_TYPE) == "RelWithDebInfo"
+            || std::string_view(PQE_BUILD_TYPE) == "MinSizeRel";
+#else
+        return false;
+#endif
+    }
+
     void print_banner() {
         std::cout << "===============================================================\n";
         std::cout << "  Parallel Query Execution Engine (PQE) - TPC-H Analytical Core\n";
@@ -36,252 +56,149 @@ namespace {
                   << "  -m, --morsel-size <rows>  Rows per morsel chunk (default: 100000)\n"
                   << "  -i, --inspect <count>     Inspect first N rows of columnar table (default: 5)\n"
                   << "  -t, --threads <num>       Worker thread count (default: 4)\n"
-                  << "  --run-queries             Run full analytical query suite\n";
+                  << "  -r, --repeat <num>        Timed runs per query; the median is reported (default: 5)\n"
+                  << "  -w, --warmup <num>        Untimed warm-up runs per query (default: 1)\n"
+                  << "  --no-queries              Load the data only, skip the query suite\n";
     }
 
-    struct BenchmarkMetrics {
-        pqe::telemetry::QueryMetrics q1;
-        pqe::telemetry::QueryMetrics q2;
-        pqe::telemetry::QueryMetrics q3;
-        pqe::telemetry::QueryMetrics q4;
-        pqe::telemetry::QueryMetrics q5;
-        pqe::telemetry::QueryMetrics q6;
-        pqe::telemetry::QueryMetrics q7;
-        pqe::telemetry::QueryMetrics q8;
-        pqe::telemetry::QueryMetrics q9;
-        pqe::telemetry::QueryMetrics q10;
+    // One benchmark query: a name and a callable that runs it and returns the
+    // number of matched rows.
+    struct Query {
+        std::string name;
+        std::function<std::size_t()> run;
     };
 
-    BenchmarkMetrics run_sequential_queries(const pqe::storage::ColumnarTable& table) {
-        std::cout << "\n===============================================================\n";
-        std::cout << "  EXECUTING BASELINE SEQUENTIAL QUERIES (T1 PROFILING)\n";
-        std::cout << "===============================================================\n";
-
-        const std::size_t total_rows = table.row_count();
-        pqe::execution::sequential::SeqScan scan(table);
-        pqe::execution::sequential::SeqFilter filter(table);
-        pqe::execution::sequential::SeqAggregator agg(table);
-        pqe::execution::sequential::SeqGroupBy group_by(table);
-        
-        BenchmarkMetrics results;
-
-        {
-            pqe::telemetry::ScopedTimer timer("Q1: Full Table Scan & COUNT(*)", total_rows);
-            std::size_t count = agg.count();
-            results.q1 = timer.stop(count);
-            results.q1.print_report();
-            std::cout << "  -> Result: " << count << " rows counted.\n\n";
+    // Runs a query `warmup` times untimed, then `repeat` times timed, and
+    // returns the run with the median latency.
+    pqe::telemetry::QueryMetrics measure(const Query& q, std::size_t total_rows, int warmup, int repeat) {
+        for (int i = 0; i < warmup; ++i) {
+            (void)q.run();
         }
-
-        {
-            pqe::telemetry::ScopedTimer timer("Q2: Filter (Quantity > 25 AND CategoryID == 2)", total_rows);
-            auto selection = filter.filter_quantity_and_category(25, 2);
-            results.q2 = timer.stop(selection.size());
-            results.q2.print_report();
+        std::vector<pqe::telemetry::QueryMetrics> runs;
+        runs.reserve(static_cast<std::size_t>(repeat));
+        for (int i = 0; i < repeat; ++i) {
+            pqe::telemetry::ScopedTimer timer(q.name, total_rows);
+            const std::size_t matched = q.run();
+            runs.push_back(timer.stop(matched));
         }
-
-        {
-            pqe::telemetry::ScopedTimer timer("Q3: Filter (Quantity > 25) + Aggregation", total_rows);
-            auto selection = filter.filter_quantity_gt(25);
-            auto result = agg.aggregate_price(selection);
-            results.q3 = timer.stop(result.count);
-            results.q3.print_report();
-            std::cout << "\n";
-        }
-
-        {
-            pqe::telemetry::ScopedTimer timer("Q4: Hash GROUP BY CategoryID", total_rows);
-            auto grouped_rows = group_by.group_by_category_sorted();
-            results.q4 = timer.stop(total_rows);
-            results.q4.print_report();
-        }
-        
-        {
-            pqe::telemetry::ScopedTimer timer("Q5: Filter (CategoryID == 1) + Aggregate Net Sales", total_rows);
-            auto selection = filter.filter_category_eq(1);
-            auto result = agg.sum_net_sales(selection);
-            (void)result;
-            results.q5 = timer.stop(selection.size());
-            results.q5.print_report();
-        }
-
-        {
-            pqe::telemetry::ScopedTimer timer("Q6: Filter (Quantity > 45) + COUNT(*)", total_rows);
-            auto selection = filter.filter_quantity_gt(45);
-            auto count = agg.count(selection);
-            results.q6 = timer.stop(count);
-            results.q6.print_report();
-        }
-
-        {
-            pqe::telemetry::ScopedTimer timer("Q7: Filter (Quantity > 20 AND CategoryID == 5) + Aggregate Price", total_rows);
-            auto selection = filter.filter_quantity_and_category(20, 5);
-            auto result = agg.aggregate_price(selection);
-            results.q7 = timer.stop(result.count);
-            results.q7.print_report();
-        }
-
-        {
-            pqe::telemetry::ScopedTimer timer("Q8: Filter (Quantity > 25) + Hash GROUP BY CategoryID", total_rows);
-            auto selection = filter.filter_quantity_gt(25);
-            auto grouped_rows = group_by.group_by_category_sorted(selection);
-            results.q8 = timer.stop(selection.size());
-            results.q8.print_report();
-        }
-
-        {
-            pqe::telemetry::ScopedTimer timer("Q9: Full Table Aggregate (Net Sales)", total_rows);
-            auto result = agg.sum_net_sales();
-            (void)result;
-            results.q9 = timer.stop(total_rows);
-            results.q9.print_report();
-        }
-
-        {
-            pqe::telemetry::ScopedTimer timer("Q10: Filter (CategoryID == 4) + Aggregate Quantity", total_rows);
-            auto result = agg.sum_quantity_where_category(4);
-            (void)result;
-            results.q10 = timer.stop(total_rows);
-            results.q10.print_report();
-        }
-        
-        return results;
+        std::sort(runs.begin(), runs.end(), [](const auto& a, const auto& b) {
+            return a.duration_microseconds < b.duration_microseconds;
+        });
+        return runs[runs.size() / 2];
     }
 
-    void run_parallel_queries(const pqe::storage::ColumnarTable& table, int threads, const BenchmarkMetrics& seq_metrics) {
-        std::cout << "\n===============================================================\n";
-        std::cout << "  EXECUTING PARALLEL QUERIES (TN = " << threads << ")\n";
-        std::cout << "===============================================================\n";
+    // Scalar single-threaded reference implementations (no OpenMP, no SIMD).
+    std::vector<Query> sequential_queries(const pqe::storage::ColumnarTable& table) {
+        using namespace pqe::execution::sequential;
+        auto filter = std::make_shared<SeqFilter>(table);
+        auto agg = std::make_shared<SeqAggregator>(table);
+        auto group_by = std::make_shared<SeqGroupBy>(table);
+        const std::size_t n = table.row_count();
+        return {
+            {"Q1: COUNT(*) (row-count metadata, no scan)", [=] { return agg->count(); }},
+            {"Q2: Filter (Quantity > 25 AND CategoryID == 2)", [=] { return filter->filter_quantity_and_category(25, 2).size(); }},
+            {"Q3: Filter (Quantity > 25) + Aggregate Price", [=] { return agg->aggregate_price(filter->filter_quantity_gt(25)).count; }},
+            {"Q4: GROUP BY CategoryID", [=] { (void)group_by->group_by_category_sorted(); return n; }},
+            {"Q5: Filter (CategoryID == 1) + Aggregate Net Sales", [=] { auto s = filter->filter_category_eq(1); (void)agg->sum_net_sales(s); return s.size(); }},
+            {"Q6: Filter (Quantity > 45) + COUNT(*)", [=] { return agg->count(filter->filter_quantity_gt(45)); }},
+            {"Q7: Filter (Quantity > 20 AND CategoryID == 5) + Aggregate Price", [=] { return agg->aggregate_price(filter->filter_quantity_and_category(20, 5)).count; }},
+            {"Q8: Filter (Quantity > 25) + GROUP BY CategoryID", [=] { auto s = filter->filter_quantity_gt(25); (void)group_by->group_by_category_sorted(s); return s.size(); }},
+            {"Q9: Full Table Aggregate (Net Sales)", [=] { (void)agg->sum_net_sales(); return n; }},
+            {"Q10: Filter (CategoryID == 4) + Aggregate Quantity", [=] { (void)agg->sum_quantity_where_category(4); return n; }},
+        };
+    }
 
-        omp_set_num_threads(threads);
+    // Parallel (OpenMP morsel) implementations. Thread count comes from
+    // omp_set_num_threads, so the same code yields T1 and TN.
+    std::vector<Query> parallel_queries(const pqe::storage::ColumnarTable& table, std::size_t morsel_size) {
+        using namespace pqe::execution::parallel;
+        auto filter = std::make_shared<OmpFilter>(table, morsel_size);
+        auto agg = std::make_shared<OmpAggregator>(table, morsel_size);
+        auto group_by = std::make_shared<OmpGroupBy>(table, morsel_size);
+        const std::size_t n = table.row_count();
+        return {
+            {"Q1: COUNT(*) (row-count metadata, no scan)", [=] { return agg->count(); }},
+            {"Q2: Filter (Quantity > 25 AND CategoryID == 2)", [=] { return filter->filter_quantity_and_category(25, 2).size(); }},
+            {"Q3: Filter (Quantity > 25) + Aggregate Price", [=] { return agg->aggregate_price(filter->filter_quantity_gt(25)).count; }},
+            {"Q4: GROUP BY CategoryID", [=] { (void)group_by->group_by_category_sorted(); return n; }},
+            {"Q5: Filter (CategoryID == 1) + Aggregate Net Sales", [=] { auto s = filter->filter_category_eq(1); (void)agg->sum_net_sales(s); return s.size(); }},
+            {"Q6: Filter (Quantity > 45) + COUNT(*)", [=] { return agg->count(filter->filter_quantity_gt(45)); }},
+            {"Q7: Filter (Quantity > 20 AND CategoryID == 5) + Aggregate Price", [=] { return agg->aggregate_price(filter->filter_quantity_and_category(20, 5)).count; }},
+            {"Q8: Filter (Quantity > 25) + GROUP BY CategoryID", [=] { auto s = filter->filter_quantity_gt(25); (void)group_by->group_by_category_sorted(s); return s.size(); }},
+            {"Q9: Full Table Aggregate (Net Sales)", [=] { (void)agg->sum_net_sales(); return n; }},
+            {"Q10: Filter (CategoryID == 4) + Aggregate Quantity", [=] { (void)agg->sum_quantity_where_category(4); return n; }},
+        };
+    }
 
+    // SIMD variants (parallel + AVX2/NEON aggregation), keyed by query index.
+    // Each runs the whole query, filter included.
+    std::vector<std::pair<std::size_t, Query>> simd_queries(const pqe::storage::ColumnarTable& table, std::size_t morsel_size) {
+        using namespace pqe::execution::parallel;
+        auto filter = std::make_shared<OmpFilter>(table, morsel_size);
+        auto agg = std::make_shared<OmpAggregator>(table, morsel_size);
+        const std::size_t n = table.row_count();
+        return {
+            {2, {"Q3: SIMD Filter + Aggregate Price", [=] { return agg->aggregate_price_simd(filter->filter_quantity_gt(25)).count; }}},
+            {4, {"Q5: SIMD Filter + Aggregate Net Sales", [=] { auto s = filter->filter_category_eq(1); (void)agg->sum_net_sales_simd(s); return s.size(); }}},
+            {6, {"Q7: SIMD Multi-Predicate + Aggregate Price", [=] { return agg->aggregate_price_simd(filter->filter_quantity_and_category(20, 5)).count; }}},
+            {8, {"Q9: SIMD Full Table Aggregate (Net Sales)", [=] { (void)agg->sum_net_sales_simd(); return n; }}},
+            {9, {"Q10: SIMD Filter + Aggregate Quantity", [=] { (void)agg->sum_quantity_where_category_simd(4); return n; }}},
+        };
+    }
+
+    struct RunConfig {
+        int threads;
+        std::size_t morsel_size;
+        int warmup;
+        int repeat;
+    };
+
+    void run_benchmark(const pqe::storage::ColumnarTable& table, const RunConfig& cfg) {
         const std::size_t total_rows = table.row_count();
-        pqe::execution::parallel::OmpScan scan(table);
-        pqe::execution::parallel::OmpFilter filter(table);
-        pqe::execution::parallel::OmpAggregator agg(table);
-        pqe::execution::parallel::OmpGroupBy group_by(table);
-        
-        auto simd_arch = pqe::execution::parallel::OmpAggregator::get_simd_architecture_name();
 
-        {
-            pqe::telemetry::ScopedTimer timer("Q1: Full Table Scan & COUNT(*)", total_rows);
-            std::size_t count = agg.count();
-            auto par_metrics = timer.stop(count);
-            pqe::telemetry::ParallelSpeedupMetrics speedup{seq_metrics.q1, par_metrics, threads};
-            speedup.print_report();
+        std::cout << "\n===============================================================\n";
+        std::cout << "  SCALAR SEQUENTIAL REFERENCE (no OpenMP, no SIMD)\n";
+        std::cout << "  median of " << cfg.repeat << " runs after " << cfg.warmup << " warm-up run(s)\n";
+        std::cout << "===============================================================\n";
+        const auto seq = sequential_queries(table);
+        std::vector<pqe::telemetry::QueryMetrics> scalar;
+        for (const auto& q : seq) {
+            scalar.push_back(measure(q, total_rows, cfg.warmup, cfg.repeat));
+            scalar.back().print_report();
         }
 
-        {
-            pqe::telemetry::ScopedTimer timer("Q2: Filter (Quantity > 25 AND CategoryID == 2)", total_rows);
-            auto selection = filter.filter_quantity_and_category(25, 2);
-            auto par_metrics = timer.stop(selection.size());
-            pqe::telemetry::ParallelSpeedupMetrics speedup{seq_metrics.q2, par_metrics, threads};
-            speedup.print_report();
+        // T1 and TN both run the parallel operators, so S_N = T1/TN measures
+        // thread scaling only. The scalar reference above differs in
+        // algorithm (hash map vs. direct array GROUP BY, scalar vs. AVX2
+        // filters) and is reported separately.
+        const auto par = parallel_queries(table, cfg.morsel_size);
+        omp_set_num_threads(1);
+        std::vector<pqe::telemetry::QueryMetrics> t1;
+        for (const auto& q : par) {
+            t1.push_back(measure(q, total_rows, cfg.warmup, cfg.repeat));
         }
 
-        {
-            pqe::telemetry::ScopedTimer timer("Q3: Filter (Quantity > 25) + Aggregate Price", total_rows);
-            auto selection = filter.filter_quantity_gt(25);
-            auto result = agg.aggregate_price(selection);
-            auto par_metrics = timer.stop(result.count);
-            pqe::telemetry::ParallelSpeedupMetrics speedup{seq_metrics.q3, par_metrics, threads};
+        std::cout << "\n===============================================================\n";
+        std::cout << "  EXECUTING PARALLEL QUERIES (TN = " << cfg.threads << ")\n";
+        std::cout << "  T1 = same parallel operators on 1 thread\n";
+        std::cout << "===============================================================\n";
+        omp_set_num_threads(cfg.threads);
+        const auto simd = simd_queries(table, cfg.morsel_size);
+        const auto simd_arch = pqe::execution::parallel::OmpAggregator::get_simd_architecture_name();
+
+        for (std::size_t i = 0; i < par.size(); ++i) {
+            const auto tn = measure(par[i], total_rows, cfg.warmup, cfg.repeat);
+            pqe::telemetry::ParallelSpeedupMetrics speedup{t1[i], tn, cfg.threads};
             speedup.print_report();
+            std::cout << "  -> Scalar Seq Ref:  " << std::fixed << std::setprecision(2)
+                      << scalar[i].duration_milliseconds << " ms\n";
 
-            // Hardware SIMD Benchmark
-            pqe::telemetry::ScopedTimer simd_timer("Q3: SIMD Filter + Aggregate Price", total_rows);
-            auto simd_result = agg.aggregate_price_simd(selection);
-            auto simd_metrics = simd_timer.stop(simd_result.count);
-            std::cout << "[TELEMETRY - SIMD SPEEDUP (" << simd_arch << ")] Q3: -> Par Time (TN): " << simd_metrics.duration_milliseconds << " ms\n";
-        }
-
-        {
-            pqe::telemetry::ScopedTimer timer("Q4: Hash GROUP BY CategoryID", total_rows);
-            auto grouped_rows = group_by.group_by_category_sorted();
-            auto par_metrics = timer.stop(total_rows);
-            pqe::telemetry::ParallelSpeedupMetrics speedup{seq_metrics.q4, par_metrics, threads};
-            speedup.print_report();
-        }
-
-        {
-            pqe::telemetry::ScopedTimer timer("Q5: Filter (CategoryID == 1) + Aggregate Net Sales", total_rows);
-            auto selection = filter.filter_category_eq(1);
-            auto result = agg.sum_net_sales(selection);
-            (void)result;
-            auto par_metrics = timer.stop(selection.size());
-            pqe::telemetry::ParallelSpeedupMetrics speedup{seq_metrics.q5, par_metrics, threads};
-            speedup.print_report();
-
-            // Hardware SIMD Benchmark
-            pqe::telemetry::ScopedTimer simd_timer("Q5: SIMD Filter + Aggregate Net Sales", total_rows);
-            auto simd_result = agg.sum_net_sales_simd(selection);
-            (void)simd_result;
-            auto simd_metrics = simd_timer.stop(selection.size());
-            std::cout << "[TELEMETRY - SIMD SPEEDUP (" << simd_arch << ")] Q5: -> Par Time (TN): " << simd_metrics.duration_milliseconds << " ms\n";
-        }
-
-        {
-            pqe::telemetry::ScopedTimer timer("Q6: Filter (Quantity > 45) + COUNT(*)", total_rows);
-            auto selection = filter.filter_quantity_gt(45);
-            auto count = agg.count(selection);
-            auto par_metrics = timer.stop(count);
-            pqe::telemetry::ParallelSpeedupMetrics speedup{seq_metrics.q6, par_metrics, threads};
-            speedup.print_report();
-        }
-
-        {
-            pqe::telemetry::ScopedTimer timer("Q7: Filter (Quantity > 20 AND CategoryID == 5) + Aggregate Price", total_rows);
-            auto selection = filter.filter_quantity_and_category(20, 5);
-            auto result = agg.aggregate_price(selection);
-            auto par_metrics = timer.stop(result.count);
-            pqe::telemetry::ParallelSpeedupMetrics speedup{seq_metrics.q7, par_metrics, threads};
-            speedup.print_report();
-
-            // Hardware SIMD Benchmark
-            pqe::telemetry::ScopedTimer simd_timer("Q7: SIMD Multi-Predicate + Aggregate Price", total_rows);
-            auto simd_result = agg.aggregate_price_simd(selection);
-            auto simd_metrics = simd_timer.stop(simd_result.count);
-            std::cout << "[TELEMETRY - SIMD SPEEDUP (" << simd_arch << ")] Q7: -> Par Time (TN): " << simd_metrics.duration_milliseconds << " ms\n";
-        }
-
-        {
-            pqe::telemetry::ScopedTimer timer("Q8: Filter (Quantity > 25) + Hash GROUP BY CategoryID", total_rows);
-            auto selection = filter.filter_quantity_gt(25);
-            auto grouped_rows = group_by.group_by_category_sorted(selection);
-            auto par_metrics = timer.stop(selection.size());
-            pqe::telemetry::ParallelSpeedupMetrics speedup{seq_metrics.q8, par_metrics, threads};
-            speedup.print_report();
-        }
-
-        {
-            pqe::telemetry::ScopedTimer timer("Q9: Full Table Aggregate (Net Sales)", total_rows);
-            auto result = agg.sum_net_sales();
-            (void)result;
-            auto par_metrics = timer.stop(total_rows);
-            pqe::telemetry::ParallelSpeedupMetrics speedup{seq_metrics.q9, par_metrics, threads};
-            speedup.print_report();
-
-            // Hardware SIMD Benchmark
-            pqe::telemetry::ScopedTimer simd_timer("Q9: SIMD Full Table Aggregate (Net Sales)", total_rows);
-            auto simd_result = agg.sum_net_sales_simd();
-            (void)simd_result;
-            auto simd_metrics = simd_timer.stop(total_rows);
-            std::cout << "[TELEMETRY - SIMD SPEEDUP (" << simd_arch << ")] Q9: -> Par Time (TN): " << simd_metrics.duration_milliseconds << " ms\n";
-        }
-
-        {
-            pqe::telemetry::ScopedTimer timer("Q10: Filter (CategoryID == 4) + Aggregate Quantity", total_rows);
-            auto result = agg.sum_quantity_where_category(4);
-            (void)result;
-            auto par_metrics = timer.stop(total_rows);
-            pqe::telemetry::ParallelSpeedupMetrics speedup{seq_metrics.q10, par_metrics, threads};
-            speedup.print_report();
-
-            // Hardware SIMD Fused Pipeline Benchmark
-            pqe::telemetry::ScopedTimer simd_timer("Q10: SIMD Filter + Aggregate Quantity", total_rows);
-            auto simd_result = agg.sum_quantity_where_category_simd(4);
-            (void)simd_result;
-            auto simd_metrics = simd_timer.stop(total_rows);
-            std::cout << "[TELEMETRY - SIMD SPEEDUP (" << simd_arch << ")] Q10: -> Par Time (TN): " << simd_metrics.duration_milliseconds << " ms\n";
+            for (const auto& [idx, sq] : simd) {
+                if (idx != i) continue;
+                const auto m = measure(sq, total_rows, cfg.warmup, cfg.repeat);
+                std::cout << "[TELEMETRY - SIMD SPEEDUP (" << simd_arch << ")] " << sq.name.substr(0, sq.name.find(':'))
+                          << ": -> Par Time (TN): " << std::fixed << std::setprecision(2) << m.duration_milliseconds << " ms\n";
+            }
         }
     }
 }
@@ -294,6 +211,8 @@ int main(int argc, char* argv[]) {
     std::size_t inspect_count = 5;
     bool run_queries = true;
     int num_threads = 4;
+    int repeat = 5;
+    int warmup = 1;
 
     const std::vector<std::string_view> args(argv + 1, argv + argc);
     for (std::size_t i = 0; i < args.size(); ++i) {
@@ -308,13 +227,24 @@ int main(int argc, char* argv[]) {
             inspect_count = static_cast<std::size_t>(std::stoull(std::string(args[++i])));
         } else if ((args[i] == "-t" || args[i] == "--threads") && i + 1 < args.size()) {
             num_threads = std::stoi(std::string(args[++i]));
+        } else if ((args[i] == "-r" || args[i] == "--repeat") && i + 1 < args.size()) {
+            repeat = std::max(1, std::stoi(std::string(args[++i])));
+        } else if ((args[i] == "-w" || args[i] == "--warmup") && i + 1 < args.size()) {
+            warmup = std::max(0, std::stoi(std::string(args[++i])));
         } else if (args[i] == "--no-queries") {
             run_queries = false;
         }
     }
 
+    std::cout << "[CONFIG] Build Type: " << (std::string_view(PQE_BUILD_TYPE).empty() ? "(none)" : PQE_BUILD_TYPE)
+              << (optimised_build() ? " (optimised)" : " (NOT optimised)") << "\n";
+    if (!optimised_build()) {
+        std::cout << "[WARNING] Unoptimised build: timings are not representative. "
+                     "Rebuild with -DCMAKE_BUILD_TYPE=Release.\n";
+    }
     std::cout << "[CONFIG] Target Dataset: " << data_path << "\n";
     std::cout << "[CONFIG] Morsel Chunk Size: " << morsel_size << " rows\n";
+    std::cout << "[CONFIG] Threads: " << num_threads << ", timed runs: " << repeat << " (median), warm-up runs: " << warmup << "\n";
     std::cout << "---------------------------------------------------------------\n";
 
     // Step 1: Memory-Mapped File Ingestion
@@ -384,7 +314,7 @@ int main(int argc, char* argv[]) {
 
     // Step 4: Morsel Partitioning Diagnostics
     std::cout << "---------------------------------------------------------------\n";
-    std::cout << "[STAGE 3] Partitioning dataset into 100k morsels...\n";
+    std::cout << "[STAGE 3] Partitioning dataset into " << morsel_size << "-row morsels...\n";
     pqe::storage::MorselAllocator allocator(table, morsel_size);
 
     std::cout << "  -> Total morsels created: " << allocator.morsel_count() << "\n";
@@ -400,8 +330,7 @@ int main(int argc, char* argv[]) {
 
     // Step 5: Always run or conditionally run sequential & parallel query suite
     if (run_queries) {
-        auto seq_metrics = run_sequential_queries(table);
-        run_parallel_queries(table, num_threads, seq_metrics);
+        run_benchmark(table, RunConfig{num_threads, morsel_size, warmup, repeat});
     }
 
     std::cout << "===============================================================\n";

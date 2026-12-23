@@ -3,12 +3,18 @@
 
 #include <atomic>
 
-#if defined(_MSC_VER)
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+    #if defined(_MSC_VER)
+        #include <intrin.h>
+    #else
+        #include <immintrin.h>
+    #endif
+    #define CPU_PAUSE() _mm_pause()
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+    #define CPU_PAUSE() asm volatile("yield")
+#elif defined(_M_ARM64)
     #include <intrin.h>
-    #define CPU_PAUSE() _mm_pause()
-#elif defined(__GNUC__) || defined(__clang__)
-    #include <x86intrin.h>
-    #define CPU_PAUSE() _mm_pause()
+    #define CPU_PAUSE() __yield()
 #else
     #define CPU_PAUSE()
 #endif

@@ -18,8 +18,14 @@ import platform
 import datetime
 import json
 
-def run_pqe_for_threads(exe_path, data_path, threads):
-    cmd = [exe_path, "--data", data_path, "--run-queries", "--threads", str(threads)]
+from pqe_common import find_engine, run_duckdb, METADATA_QUERIES
+
+MORSEL_SIZE = None  # set from --morsel-size in main()
+
+def run_pqe_for_threads(exe_path, data_path, threads, repeat):
+    cmd = [exe_path, "--data", data_path, "--threads", str(threads), "--repeat", str(repeat)]
+    if MORSEL_SIZE is not None:
+        cmd += ["--morsel-size", str(MORSEL_SIZE)]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         print(f"Error executing PQE on {threads} threads:")
@@ -74,111 +80,45 @@ def run_pqe_for_threads(exe_path, data_path, threads):
 
     return seq_times, par_times, simd_times, par_cycles
 
-def run_duckdb_for_threads(data_path, threads):
-    con = duckdb.connect(database=':memory:')
-    con.execute(f"SET threads = {threads};")
-    con.execute(f"CREATE TABLE lineitem AS SELECT * FROM read_csv_auto('{data_path}')")
-    
-    duck_metrics = {}
-    
-    # Q1
-    t0 = time.perf_counter()
-    con.execute("SELECT COUNT(*) FROM lineitem").fetchall()
-    duck_metrics["Q1"] = (time.perf_counter() - t0) * 1000.0
-    
-    # Q2
-    t0 = time.perf_counter()
-    con.execute("SELECT * FROM lineitem WHERE Quantity > 25 AND CategoryID = 2").fetchall()
-    duck_metrics["Q2"] = (time.perf_counter() - t0) * 1000.0
-
-    # Q3
-    t0 = time.perf_counter()
-    con.execute("SELECT COUNT(*), SUM(Price), AVG(Price), MIN(Price), MAX(Price) FROM lineitem WHERE Quantity > 25").fetchall()
-    duck_metrics["Q3"] = (time.perf_counter() - t0) * 1000.0
-
-    # Q4
-    t0 = time.perf_counter()
-    con.execute("SELECT CategoryID, COUNT(*), SUM(Quantity), SUM(Price), MIN(Price), MAX(Price) FROM lineitem GROUP BY CategoryID").fetchall()
-    duck_metrics["Q4"] = (time.perf_counter() - t0) * 1000.0
-
-    # Q5
-    t0 = time.perf_counter()
-    con.execute("SELECT SUM(Price * (1.0 - Discount) * Quantity) FROM lineitem WHERE CategoryID = 1").fetchall()
-    duck_metrics["Q5"] = (time.perf_counter() - t0) * 1000.0
-
-    # Q6
-    t0 = time.perf_counter()
-    con.execute("SELECT COUNT(*) FROM lineitem WHERE Quantity > 45").fetchall()
-    duck_metrics["Q6"] = (time.perf_counter() - t0) * 1000.0
-
-    # Q7
-    t0 = time.perf_counter()
-    con.execute("SELECT COUNT(*), SUM(Price), AVG(Price), MIN(Price), MAX(Price) FROM lineitem WHERE Quantity > 20 AND CategoryID = 5").fetchall()
-    duck_metrics["Q7"] = (time.perf_counter() - t0) * 1000.0
-
-    # Q8
-    t0 = time.perf_counter()
-    con.execute("SELECT CategoryID, COUNT(*), SUM(Quantity), SUM(Price), MIN(Price), MAX(Price) FROM lineitem WHERE Quantity > 25 GROUP BY CategoryID").fetchall()
-    duck_metrics["Q8"] = (time.perf_counter() - t0) * 1000.0
-
-    # Q9
-    t0 = time.perf_counter()
-    con.execute("SELECT SUM(Price * (1.0 - Discount) * Quantity) FROM lineitem").fetchall()
-    duck_metrics["Q9"] = (time.perf_counter() - t0) * 1000.0
-
-    # Q10
-    t0 = time.perf_counter()
-    con.execute("SELECT SUM(Quantity) FROM lineitem WHERE CategoryID = 4").fetchall()
-    duck_metrics["Q10"] = (time.perf_counter() - t0) * 1000.0
-
-    return duck_metrics
-
-def estimate_amdahl_p(t1, t8):
-    # Amdahl's law: S_8 = T1 / T8 = 1 / ((1-p) + p/8)
-    # => 1 - p + p/8 = T8 / T1
-    # => 1 - 7/8 * p = T8 / T1
-    # => 7/8 * p = 1 - T8 / T1
-    # => p = (8/7) * (1 - T8 / T1)
-    if t1 <= 0.001 or t8 <= 0:
+def estimate_amdahl_p(t1, tn, n):
+    """Parallel fraction p from Amdahl's law, S_N = T1/TN = 1 / ((1-p) + p/N)
+    => p = (1 - TN/T1) / (1 - 1/N). Clamped to [0, 0.999]."""
+    if n <= 1 or t1 <= 0.001 or tn <= 0:
         return 0.0
-    ratio = t8 / t1
-    p = (8.0 / 7.0) * (1.0 - ratio)
+    p = (1.0 - tn / t1) / (1.0 - 1.0 / n)
     return max(0.0, min(0.999, p))
 
-def generate_scalability_dashboard(sweep_data, thread_list, output_file="scalability_dashboard.html"):
+def generate_scalability_dashboard(sweep_data, thread_list, base_t, morsel_size, output_file="scalability_dashboard.html"):
     print("Generating Scalability & Parallel Efficiency Dashboard...")
     
-    # Calculate average speedup per thread count across all queries
+    top_t = max(thread_list)
+    scan_queries = [f"Q{i}" for i in range(1, 11) if f"Q{i}" not in METADATA_QUERIES]
+
+    # Average speedup per thread count over the queries that scan data
+    # (metadata-only queries have no meaningful speedup).
     avg_speedups = []
     avg_efficiencies = []
-    ideal_speedups = [float(t) for t in thread_list]
+    ideal_speedups = [float(t) / base_t for t in thread_list]
     
     for t in thread_list:
-        speedup_sum = 0.0
-        count = 0
-        for i in range(1, 11):
-            q = f"Q{i}"
-            s = sweep_data[t]["speedups"].get(q, 1.0)
-            speedup_sum += s
-            count += 1
-        avg_s = speedup_sum / max(count, 1)
+        vals = [sweep_data[t]["speedups"][q] for q in scan_queries if q in sweep_data[t]["speedups"]]
+        avg_s = sum(vals) / max(len(vals), 1)
         avg_speedups.append(round(avg_s, 2))
-        avg_efficiencies.append(round((avg_s / t) * 100.0, 1))
+        avg_efficiencies.append(round((avg_s / (t / base_t)) * 100.0, 1))
 
-    # Overall Amdahl estimation
-    overall_p = estimate_amdahl_p(
-        sum(sweep_data[1]["pqe_par"].values()),
-        sum(sweep_data[8]["pqe_par"].values()) if 8 in sweep_data else sum(sweep_data[thread_list[-1]]["pqe_par"].values())
-    )
+    # Overall Amdahl estimation from total scan-query time at base_t and top_t
+    def total(t):
+        return sum(sweep_data[t]["pqe_par"].get(q, 0.0) for q in scan_queries)
+    overall_p = estimate_amdahl_p(total(base_t), total(top_t), top_t / base_t)
     seq_fraction_pct = (1.0 - overall_p) * 100.0
     amdahl_curve = []
     for t in thread_list:
-        pred_s = 1.0 / ((1.0 - overall_p) + (overall_p / t))
+        pred_s = 1.0 / ((1.0 - overall_p) + (overall_p / (t / base_t)))
         amdahl_curve.append(round(pred_s, 2))
 
     # Build query detail table rows
     query_names = {
-        "Q1": "Full Table Scan (COUNT)",
+        "Q1": "COUNT(*) (row-count metadata, no scan)",
         "Q2": "Dense Filter (Qty > 25 & Line# = 2)",
         "Q3": "Filter + Multi-Metric Agg",
         "Q4": "Hash GROUP BY Line# (Direct Array)",
@@ -190,43 +130,60 @@ def generate_scalability_dashboard(sweep_data, thread_list, output_file="scalabi
         "Q10": "Fused Scalar Reduction (Line# = 4)"
     }
 
+    def ms(t):
+        return f"{t:.2f} ms" if t is not None else "n/a"
+
     table_rows = ""
+    pqe_wins = 0
+    compared = 0
+    peak_q, peak_s = None, 0.0
     for i in range(1, 11):
         q = f"Q{i}"
-        t1 = sweep_data[1]["pqe_par"].get(q, 0.0)
-        t2 = sweep_data.get(2, {}).get("pqe_par", {}).get(q, 0.0)
-        t4 = sweep_data.get(4, {}).get("pqe_par", {}).get(q, 0.0)
-        t8 = sweep_data.get(8, {}).get("pqe_par", {}).get(q, 0.0)
-        
-        simd_8 = sweep_data.get(8, {}).get("pqe_simd", {}).get(q, None)
-        duck_8 = sweep_data.get(8, {}).get("duck", {}).get(q, 0.0)
-        
-        s8 = sweep_data.get(8, {}).get("speedups", {}).get(q, 1.0)
-        eff8 = (s8 / 8.0) * 100.0
-        p_est = estimate_amdahl_p(t1, t8) * 100.0
-        
-        best_pqe = min(t8, simd_8) if simd_8 is not None else t8
-        winner = "PQE Engine" if best_pqe <= duck_8 else "DuckDB"
-        w_class = "text-emerald-400 font-bold" if winner == "PQE Engine" else "text-amber-400 font-bold"
-        
-        simd_display = f"{simd_8:.2f} ms" if simd_8 is not None else "-"
+        is_meta = q in METADATA_QUERIES
+        times = [sweep_data[t]["pqe_par"].get(q) for t in thread_list]
+        t_base, t_top = times[0], times[-1]
+        simd_top = sweep_data[top_t]["pqe_simd"].get(q)
+        duck_top = sweep_data[top_t]["duck"].get(q)
+        s_top = sweep_data[top_t]["speedups"].get(q)
+
+        if is_meta or s_top is None:
+            speed_txt = eff_txt = p_txt = "-"
+        else:
+            speed_txt = f"{s_top:.2f}x"
+            eff_txt = f"{s_top / (top_t / base_t) * 100.0:.1f}%"
+            p_txt = f"{estimate_amdahl_p(t_base, t_top, top_t / base_t) * 100.0:.1f}%"
+            if s_top > peak_s:
+                peak_q, peak_s = q, s_top
+
+        pqe_times = [t for t in (t_top, simd_top) if t is not None]
+        if is_meta or not pqe_times or duck_top is None:
+            winner, w_class = "-", "text-gray-500"
+        else:
+            winner = "PQE Engine" if min(pqe_times) <= duck_top else "DuckDB"
+            w_class = "text-emerald-400 font-bold" if winner == "PQE Engine" else "text-amber-400 font-bold"
+            compared += 1
+            pqe_wins += winner == "PQE Engine"
+
+        time_cells = "".join(
+            f'<td class="py-3 px-4 {"text-emerald-400 font-bold" if t == top_t else "text-gray-400"}">{ms(v)}</td>'
+            for t, v in zip(thread_list, times))
 
         table_rows += f"""
         <tr class="border-b border-gray-800 hover:bg-gray-800/40 font-mono text-xs">
             <td class="py-3 px-4 font-bold text-white">{q}</td>
             <td class="py-3 px-4 text-gray-300 font-sans text-left">{query_names.get(q, '')}</td>
-            <td class="py-3 px-4 text-gray-400">{t1:.2f} ms</td>
-            <td class="py-3 px-4 text-gray-400">{t2:.2f} ms</td>
-            <td class="py-3 px-4 text-gray-400">{t4:.2f} ms</td>
-            <td class="py-3 px-4 text-emerald-400 font-bold">{t8:.2f} ms</td>
-            <td class="py-3 px-4 text-purple-400 font-bold">{simd_display}</td>
-            <td class="py-3 px-4 text-amber-400">{duck_8:.2f} ms</td>
-            <td class="py-3 px-4 text-blue-400 font-bold">{s8:.2f}x</td>
-            <td class="py-3 px-4 text-gray-300">{eff8:.1f}%</td>
-            <td class="py-3 px-4 text-gray-300">{p_est:.1f}%</td>
+            {time_cells}
+            <td class="py-3 px-4 text-purple-400 font-bold">{ms(simd_top) if simd_top is not None else "-"}</td>
+            <td class="py-3 px-4 text-amber-400">{ms(duck_top)}</td>
+            <td class="py-3 px-4 text-blue-400 font-bold">{speed_txt}</td>
+            <td class="py-3 px-4 text-gray-300">{eff_txt}</td>
+            <td class="py-3 px-4 text-gray-300">{p_txt}</td>
             <td class="py-3 px-4 {w_class} font-sans">{winner}</td>
         </tr>
         """
+    thread_headers = "".join(
+        f'<th class="py-3 px-4{" text-emerald-400" if t == top_t else ""}">{t}T</th>' for t in thread_list)
+    threads_txt = ", ".join(str(t) for t in thread_list)
 
     html = f"""<!DOCTYPE html>
 <html lang="en">
@@ -246,19 +203,18 @@ def generate_scalability_dashboard(sweep_data, thread_list, output_file="scalabi
         <div class="flex items-center justify-between border-b border-gray-800 pb-6">
             <div>
                 <div class="flex items-center space-x-3">
-                    <span class="bg-blue-500/20 text-blue-400 border border-blue-500/30 px-3 py-1 rounded-full text-xs font-semibold uppercase tracking-wider">COA First Review Analysis</span>
-                    <span class="bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 px-3 py-1 rounded-full text-xs font-semibold uppercase tracking-wider">Amdahl's Law Validated</span>
+                    <span class="bg-blue-500/20 text-blue-400 border border-blue-500/30 px-3 py-1 rounded-full text-xs font-semibold uppercase tracking-wider">Strong scaling, T1 = same code on {base_t} thread(s)</span>
                 </div>
                 <h1 class="text-4xl font-black text-transparent bg-clip-text bg-gradient-to-r from-blue-400 via-indigo-400 to-emerald-400 mt-2">
                     Multi-Core CPU Scalability & Efficiency Sweep
                 </h1>
                 <p class="text-gray-400 text-sm mt-1">
-                    Systematic intra-operator scaling analysis across <span class="text-white font-medium">1, 2, 4, and 8 CPU threads</span> on the official TPC-H Scale Factor 1.0 benchmark (6,001,215 records).
+                    Intra-operator scaling across <span class="text-white font-medium">{threads_txt} threads</span> on TPC-H lineitem data (single-table queries).
                 </p>
             </div>
             <div class="text-right text-xs text-gray-500 space-y-1">
                 <p>Platform: <span class="text-gray-300 font-mono">{platform.system()} {platform.release()} ({platform.machine()})</span></p>
-                <p>Morsel Size: <span class="text-gray-300 font-mono">100,000 rows</span></p>
+                <p>Morsel Size: <span class="text-gray-300 font-mono">{morsel_size:,} rows</span></p>
                 <p>Estimated Parallel Fraction (P): <span class="text-emerald-400 font-mono font-bold">{overall_p*100.0:.1f}%</span></p>
             </div>
         </div>
@@ -271,19 +227,19 @@ def generate_scalability_dashboard(sweep_data, thread_list, output_file="scalabi
                 <div class="text-xs text-gray-400 mt-1">Fitted via Amdahl's Law model</div>
             </div>
             <div class="bg-gray-900/80 border border-gray-800 p-5 rounded-xl shadow-lg">
-                <div class="text-xs uppercase text-gray-500 font-semibold tracking-wider">Peak Parallel Speedup (8T)</div>
-                <div class="text-2xl font-black text-blue-400 mt-1">{max(sweep_data.get(8, {}).get('speedups', {}).values()):.2f}x</div>
-                <div class="text-xs text-gray-400 mt-1">Observed on Hash Group-By</div>
+                <div class="text-xs uppercase text-gray-500 font-semibold tracking-wider">Peak Parallel Speedup ({top_t}T)</div>
+                <div class="text-2xl font-black text-blue-400 mt-1">{peak_s:.2f}x</div>
+                <div class="text-xs text-gray-400 mt-1">Observed on {peak_q or "-"}</div>
             </div>
             <div class="bg-gray-900/80 border border-gray-800 p-5 rounded-xl shadow-lg">
-                <div class="text-xs uppercase text-gray-500 font-semibold tracking-wider">8-Thread Avg Efficiency</div>
+                <div class="text-xs uppercase text-gray-500 font-semibold tracking-wider">{top_t}-Thread Avg Efficiency</div>
                 <div class="text-2xl font-black text-amber-400 mt-1">{avg_efficiencies[-1]:.1f}%</div>
                 <div class="text-xs text-gray-400 mt-1">E = (S_N / N) * 100%</div>
             </div>
             <div class="bg-gray-900/80 border border-gray-800 p-5 rounded-xl shadow-lg">
-                <div class="text-xs uppercase text-gray-500 font-semibold tracking-wider">TPC-H SF1 Head-to-Head</div>
-                <div class="text-2xl font-black text-purple-400 mt-1">7 / 10 Wins</div>
-                <div class="text-xs text-gray-400 mt-1">PQE defeats DuckDB on 70% of suite</div>
+                <div class="text-xs uppercase text-gray-500 font-semibold tracking-wider">PQE vs DuckDB ({top_t}T each)</div>
+                <div class="text-2xl font-black text-purple-400 mt-1">{pqe_wins} / {compared} Wins</div>
+                <div class="text-xs text-gray-400 mt-1">Median latencies, metadata queries excluded</div>
             </div>
         </div>
 
@@ -313,7 +269,7 @@ def generate_scalability_dashboard(sweep_data, thread_list, output_file="scalabi
             <div class="p-5 border-b border-gray-800 flex items-center justify-between">
                 <div>
                     <h2 class="text-lg font-bold text-white">Full Analytical Query Scalability Sweep</h2>
-                    <p class="text-xs text-gray-400 mt-0.5">Execution latency across 1T, 2T, 4T, 8T OpenMP threads, hardware AVX2 SIMD, and DuckDB baseline.</p>
+                    <p class="text-xs text-gray-400 mt-0.5">Median latency per thread count, SIMD variant and DuckDB at {top_t} threads.</p>
                 </div>
             </div>
             <div class="overflow-x-auto">
@@ -322,12 +278,9 @@ def generate_scalability_dashboard(sweep_data, thread_list, output_file="scalabi
                         <tr>
                             <th class="py-3 px-4">Q#</th>
                             <th class="py-3 px-4 text-left">Query Description</th>
-                            <th class="py-3 px-4">1T (Seq)</th>
-                            <th class="py-3 px-4">2T</th>
-                            <th class="py-3 px-4">4T</th>
-                            <th class="py-3 px-4 text-emerald-400">8T (Par)</th>
-                            <th class="py-3 px-4 text-purple-400">8T (SIMD)</th>
-                            <th class="py-3 px-4 text-amber-400">DuckDB (8T)</th>
+                            {thread_headers}
+                            <th class="py-3 px-4 text-purple-400">{top_t}T (SIMD)</th>
+                            <th class="py-3 px-4 text-amber-400">DuckDB ({top_t}T)</th>
                             <th class="py-3 px-4 text-blue-400">Speedup</th>
                             <th class="py-3 px-4">Efficiency</th>
                             <th class="py-3 px-4">Parallel % (p)</th>
@@ -345,7 +298,7 @@ def generate_scalability_dashboard(sweep_data, thread_list, output_file="scalabi
         <div class="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs text-gray-400 bg-gray-900/40 border border-gray-800 p-5 rounded-xl">
             <div>
                 <h4 class="font-bold text-gray-200 mb-1">1. Morsel-Driven Dynamic Load Balancing</h4>
-                <p>Partitioning 6 Million rows into 61 independent 100,000-row chunks guarantees that faster cores dynamically steal morsels, preventing straggler thread penalties and achieving near-linear speedups on dense queries.</p>
+                <p>Rows are split into {morsel_size:,}-row morsels that threads claim dynamically from a shared atomic counter, so faster cores take more work and stragglers are limited to one morsel.</p>
             </div>
             <div>
                 <h4 class="font-bold text-gray-200 mb-1">2. Amdahl's Law & Synchronization Overhead</h4>
@@ -353,7 +306,7 @@ def generate_scalability_dashboard(sweep_data, thread_list, output_file="scalabi
             </div>
             <div>
                 <h4 class="font-bold text-gray-200 mb-1">3. Memory Bus Saturation (DDR Bandwidth)</h4>
-                <p>At 8 threads executing AVX2 arithmetic (Q9 and Q10), throughput reaches over 1.2 Billion rows/sec. Here, speedup begins to plateau not because of software locking, but because CPU cores saturate physical DDR RAM memory channels.</p>
+                <p>Simple full-table reductions (Q9, Q10) move little computation per byte, so their speedup is expected to flatten as memory bandwidth, not core count, becomes the limit. Confirming this needs hardware counters (e.g. perf/uProf), which this dashboard does not collect.</p>
             </div>
         </div>
     </div>
@@ -405,7 +358,7 @@ def generate_scalability_dashboard(sweep_data, thread_list, output_file="scalabi
                     x: {{ ticks: {{ color: '#94a3b8' }}, grid: {{ color: '#1e293b' }} }},
                     y: {{ 
                         beginAtZero: true, 
-                        max: 8.5,
+                        suggestedMax: {top_t / base_t + 0.5},
                         ticks: {{ color: '#94a3b8' }}, 
                         grid: {{ color: '#1e293b' }},
                         title: {{ display: true, text: 'Speedup Factor (S_N)', color: '#94a3b8' }}
@@ -461,14 +414,14 @@ def main():
     parser.add_argument("--data", type=str, default="data/tpch/lineitem_sf1.csv", help="Path to TPC-H lineitem CSV")
     parser.add_argument("--threads", nargs="+", type=int, default=[1, 2, 4, 8], help="List of thread counts to sweep")
     parser.add_argument("--out", type=str, default="scalability_dashboard.html", help="Output HTML report")
+    parser.add_argument("--exe", type=str, default=None, help="Path to pqe_engine (default: search build/bin)")
+    parser.add_argument("--repeat", type=int, default=5, help="Timed runs per query for both engines; the median is reported")
+    parser.add_argument("--morsel-size", type=int, default=100000, help="Rows per morsel passed to the engine")
     args = parser.parse_args()
-
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    exe_path = os.path.join(base_dir, "build", "bin", "pqe_engine.exe")
-
-    if not os.path.exists(exe_path):
-        print(f"Error: {exe_path} not found. Please compile the engine.")
-        sys.exit(1)
+    args.threads = sorted(set(args.threads))
+    global MORSEL_SIZE
+    MORSEL_SIZE = args.morsel_size
+    exe_path = find_engine(args.exe)
 
     print("===============================================================")
     print("  PQE Multi-Thread Scalability & Amdahl's Law Sweep Harness")
@@ -480,10 +433,12 @@ def main():
 
     for t in args.threads:
         print(f"--> [SWEEP] Executing PQE Engine with {t} thread(s)...")
-        seq, par, simd, cycles = run_pqe_for_threads(exe_path, args.data, t)
+        seq, par, simd, cycles = run_pqe_for_threads(exe_path, args.data, t, args.repeat)
+        if par is None:
+            sys.exit(f"Error: PQE run with {t} thread(s) failed; no dashboard written.")
         
         print(f"--> [SWEEP] Executing DuckDB baseline with {t} thread(s)...")
-        duck = run_duckdb_for_threads(args.data, t)
+        duck = run_duckdb(args.data, t, repeat=args.repeat)
 
         sweep_data[t] = {
             "pqe_seq": seq,
@@ -495,17 +450,20 @@ def main():
         }
 
     # Calculate true Strong Scaling Speedup S_N = T_1(par) / T_N(par)
-    t1_par = sweep_data[1]["pqe_par"] if 1 in sweep_data else sweep_data[args.threads[0]]["pqe_par"]
+    # Baseline is the smallest thread count swept (1 unless --threads omits it).
+    base_t = args.threads[0]
+    t1_par = sweep_data[base_t]["pqe_par"]
     for t in args.threads:
         speedups = {}
         for q, tn in sweep_data[t]["pqe_par"].items():
-            t1 = t1_par.get(q, tn)
-            s = (t1 / max(tn, 0.001)) if (tn > 0 and t1 > 0) else 1.0
-            speedups[q] = s
+            t1 = t1_par.get(q)
+            if q in METADATA_QUERIES or t1 is None or t1 <= 0 or tn <= 0:
+                continue
+            speedups[q] = t1 / tn
         sweep_data[t]["speedups"] = speedups
 
     # Generate interactive HTML dashboard
-    generate_scalability_dashboard(sweep_data, args.threads, args.out)
+    generate_scalability_dashboard(sweep_data, args.threads, base_t, args.morsel_size, args.out)
 
 if __name__ == "__main__":
     main()

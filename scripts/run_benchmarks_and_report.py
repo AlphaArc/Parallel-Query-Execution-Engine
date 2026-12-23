@@ -9,17 +9,11 @@ import webbrowser
 import platform
 import datetime
 
-def run_pqe_engine(data_path, threads):
+from pqe_common import find_engine, run_duckdb, METADATA_QUERIES, QUERIES
+
+def run_pqe_engine(data_path, threads, exe_path, repeat):
     print(f"Running PQE Engine on {threads} threads with TPC-H benchmark...")
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    exe_path = os.path.join(base_dir, "build", "bin", "pqe_engine.exe")
-    
-    if not os.path.exists(exe_path):
-        print(f"Error: Executable not found at {exe_path}.")
-        print("Please rebuild the C++ engine (e.g. `cmake -B build` and `cmake --build build --config Release`)")
-        sys.exit(1)
-        
-    cmd = [exe_path, "--data", data_path, "--run-queries", "--threads", str(threads)]
+    cmd = [exe_path, "--data", data_path, "--threads", str(threads), "--repeat", str(repeat)]
     
     result = subprocess.run(cmd, capture_output=True, text=True)
     
@@ -66,66 +60,7 @@ def run_pqe_engine(data_path, threads):
 
 run_pqe = run_pqe_engine
 
-def run_duckdb(data_path):
-    print("Running DuckDB Baseline on TPC-H Dataset...")
-    con = duckdb.connect(database=':memory:')
-    con.execute(f"CREATE TABLE lineitem AS SELECT * FROM read_csv_auto('{data_path}')")
-    
-    duckdb_metrics = {}
-    
-    # Q1: Full Table Scan & COUNT(*)
-    start = time.perf_counter()
-    con.execute("SELECT COUNT(*) FROM lineitem").fetchall()
-    duckdb_metrics["Q1"] = (time.perf_counter() - start) * 1000.0
-    
-    # Q2: Filter (Quantity > 25 AND CategoryID = 2)
-    start = time.perf_counter()
-    con.execute("SELECT * FROM lineitem WHERE Quantity > 25 AND CategoryID = 2").fetchall()
-    duckdb_metrics["Q2"] = (time.perf_counter() - start) * 1000.0
-    
-    # Q3: Filter (Quantity > 25) + Aggregation
-    start = time.perf_counter()
-    con.execute("SELECT COUNT(*), SUM(Price), AVG(Price), MIN(Price), MAX(Price) FROM lineitem WHERE Quantity > 25").fetchall()
-    duckdb_metrics["Q3"] = (time.perf_counter() - start) * 1000.0
-    
-    # Q4: Hash GROUP BY CategoryID
-    start = time.perf_counter()
-    con.execute("SELECT CategoryID, COUNT(*), SUM(Quantity), SUM(Price), MIN(Price), MAX(Price) FROM lineitem GROUP BY CategoryID").fetchall()
-    duckdb_metrics["Q4"] = (time.perf_counter() - start) * 1000.0
-
-    # Q5: Filter (CategoryID = 1) + Aggregate Net Sales (TPC-H Q1 formula)
-    start = time.perf_counter()
-    con.execute("SELECT SUM(Price * (1.0 - Discount) * Quantity) FROM lineitem WHERE CategoryID = 1").fetchall()
-    duckdb_metrics["Q5"] = (time.perf_counter() - start) * 1000.0
-
-    # Q6: High-Selectivity Filter (Quantity > 45) + COUNT(*)
-    start = time.perf_counter()
-    con.execute("SELECT COUNT(*) FROM lineitem WHERE Quantity > 45").fetchall()
-    duckdb_metrics["Q6"] = (time.perf_counter() - start) * 1000.0
-
-    # Q7: Multi-Predicate Filter + Price Aggregation
-    start = time.perf_counter()
-    con.execute("SELECT COUNT(*), SUM(Price), AVG(Price), MIN(Price), MAX(Price) FROM lineitem WHERE Quantity > 20 AND CategoryID = 5").fetchall()
-    duckdb_metrics["Q7"] = (time.perf_counter() - start) * 1000.0
-
-    # Q8: Filter (Quantity > 25) + Hash GROUP BY CategoryID
-    start = time.perf_counter()
-    con.execute("SELECT CategoryID, COUNT(*), SUM(Quantity), SUM(Price), MIN(Price), MAX(Price) FROM lineitem WHERE Quantity > 25 GROUP BY CategoryID").fetchall()
-    duckdb_metrics["Q8"] = (time.perf_counter() - start) * 1000.0
-
-    # Q9: Full Table Aggregate Net Sales (TPC-H Q1 formula)
-    start = time.perf_counter()
-    con.execute("SELECT SUM(Price * (1.0 - Discount) * Quantity) FROM lineitem").fetchall()
-    duckdb_metrics["Q9"] = (time.perf_counter() - start) * 1000.0
-
-    # Q10: Filter (CategoryID = 4) + Aggregate Quantity
-    start = time.perf_counter()
-    con.execute("SELECT SUM(Quantity) FROM lineitem WHERE CategoryID = 4").fetchall()
-    duckdb_metrics["Q10"] = (time.perf_counter() - start) * 1000.0
-    
-    return duckdb_metrics
-
-def generate_html(pqe, duck, simd, data_path, threads, output_html="benchmark_dashboard.html"):
+def generate_html(pqe, duck, simd, data_path, threads, repeat, output_html="benchmark_dashboard.html"):
     print("Generating TPC-H HTML Benchmark Dashboard...")
     
     sample_records = []
@@ -142,8 +77,8 @@ def generate_html(pqe, duck, simd, data_path, threads, output_html="benchmark_da
         header = []
 
     queries = {
-        "Q1": ("Full Table Scan (COUNT)", "SELECT COUNT(*) FROM lineitem;", "Compiled predicate loops avoiding query planning overhead", "Highly vectorized parallel counting"),
-        "Q2": ("TPC-H Dense Filtered Scan", "SELECT * FROM lineitem WHERE Quantity > 25 AND CategoryID = 2;", "Zero-copy scanning and tight columnar loops without Arrow conversion", "Vectorized filter pushdown"),
+        "Q1": ("COUNT(*) (row-count metadata, no scan)", "SELECT COUNT(*) FROM lineitem;", "-", "-"),
+        "Q2": ("Two-predicate filter (PQE builds a selection vector; DuckDB counts)", "SELECT COUNT(*) FROM lineitem WHERE Quantity > 25 AND CategoryID = 2;", "Zero-copy scanning and tight columnar loops", "Vectorized filter pushdown"),
         "Q3": ("TPC-H Filter + Multi-Metric Agg", "SELECT COUNT(*), SUM(Price), AVG(Price), MIN(Price), MAX(Price) FROM lineitem WHERE Quantity > 25;", "Hardware AVX2 SIMD Gather/Accumulate and cache locality", "Vectorized aggregation primitives"),
         "Q4": ("TPC-H Hash GROUP BY Line#", "SELECT CategoryID, COUNT(*), SUM(Quantity), SUM(Price), MIN(Price), MAX(Price) FROM lineitem GROUP BY CategoryID;", "Lock-Free Thread-Local Maps for low cardinality", "Optimized hash table probing and vectorization"),
         "Q5": ("TPC-H Q1 Filtered Net Sales", "SELECT SUM(Price * (1.0 - Discount) * Quantity) FROM lineitem WHERE CategoryID = 1;", "Hardware SIMD AVX2 intrinsic arithmetic", "Vectorized expression evaluation"),
@@ -157,20 +92,31 @@ def generate_html(pqe, duck, simd, data_path, threads, output_html="benchmark_da
     simd_arch = simd.get('arch', 'Unknown')
     simd_header = f"PQE Latency (SIMD {simd_arch})" if simd_arch != "NONE" else "PQE Latency (SIMD)"
     
+    def ms(t):
+        return f"{t:.2f} ms" if t is not None else "n/a"
+
     rows_html = ""
+    pqe_wins = 0
+    compared = 0
     for i in range(1, 11):
         q = f"Q{i}"
-        pqe_t = pqe.get(q, 0.0)
-        duck_t = duck.get(q, 0.0)
+        # A query missing from the engine output is an error, never a 0 ms win.
+        pqe_t = pqe.get(q)
+        duck_t = duck.get(q)
         simd_t = simd.get(q, None)
         
         desc, sql, pqe_win, duck_win = queries.get(q, ("Unknown", "", "Compiled performance", "Vectorized performance"))
         
-        best_pqe = min(pqe_t, simd_t) if simd_t is not None else pqe_t
+        # Best of PQE's two full-query variants (scalar-parallel and SIMD).
+        pqe_times = [t for t in (pqe_t, simd_t) if t is not None]
+        best_pqe = min(pqe_times) if pqe_times else None
         
-        if best_pqe == 0.0 and duck_t > 0:
-            winner = "PQE Engine"
-            speedup_text = "Infinite (Metadata)"
+        if q in METADATA_QUERIES:
+            winner = "-"
+            speedup_text = "metadata, not compared"
+        elif best_pqe is None or duck_t is None:
+            winner = "-"
+            speedup_text = "n/a (missing result)"
         elif best_pqe < duck_t:
             winner = "PQE Engine"
             speedup = duck_t / max(best_pqe, 0.001)
@@ -180,9 +126,17 @@ def generate_html(pqe, duck, simd, data_path, threads, output_html="benchmark_da
             speedup = best_pqe / max(duck_t, 0.001)
             speedup_text = f"{speedup:.2f}x Faster"
             
-        reason = pqe_win if winner == "PQE Engine" else duck_win
+        if winner in ("PQE Engine", "DuckDB"):
+            compared += 1
+            pqe_wins += winner == "PQE Engine"
+        reason = pqe_win if winner == "PQE Engine" else duck_win if winner == "DuckDB" else "-"
             
-        winner_badge = f'<span class="bg-blue-900 text-blue-300 py-1 px-3 rounded-full text-xs font-bold">{winner}</span>' if winner == "PQE Engine" else f'<span class="bg-yellow-900 text-yellow-300 py-1 px-3 rounded-full text-xs font-bold">{winner}</span>'
+        if winner == "PQE Engine":
+            winner_badge = f'<span class="bg-blue-900 text-blue-300 py-1 px-3 rounded-full text-xs font-bold">{winner}</span>'
+        elif winner == "DuckDB":
+            winner_badge = f'<span class="bg-yellow-900 text-yellow-300 py-1 px-3 rounded-full text-xs font-bold">{winner}</span>'
+        else:
+            winner_badge = '<span class="text-gray-600">-</span>'
         
         simd_text = f'<span class="text-purple-400 font-mono font-bold">{simd_t:.2f} ms</span>' if simd_t is not None else '<span class="text-gray-600">-</span>'
             
@@ -190,9 +144,9 @@ def generate_html(pqe, duck, simd, data_path, threads, output_html="benchmark_da
         <tr class="border-b border-gray-700 hover:bg-gray-800 transition" title="{sql}">
             <td class="py-4 px-6 font-medium text-white underline decoration-dotted cursor-help">{q}</td>
             <td class="py-4 px-6 text-gray-300">{desc}</td>
-            <td class="py-4 px-6 text-emerald-400 font-mono font-semibold">{pqe_t:.2f} ms</td>
+            <td class="py-4 px-6 text-emerald-400 font-mono font-semibold">{ms(pqe_t)}</td>
             <td class="py-4 px-6 bg-gray-900/50">{simd_text}</td>
-            <td class="py-4 px-6 text-amber-400 font-mono">{duck_t:.2f} ms</td>
+            <td class="py-4 px-6 text-amber-400 font-mono">{ms(duck_t)}</td>
             <td class="py-4 px-6">{winner_badge}</td>
             <td class="py-4 px-6 font-bold text-white">{speedup_text}</td>
             <td class="py-4 px-6 text-xs text-gray-400 italic">{reason}</td>
@@ -203,9 +157,13 @@ def generate_html(pqe, duck, simd, data_path, threads, output_html="benchmark_da
     if header and sample_records:
         tpch_labels = ["OrderKey (TxID)", "PartKey (CustID)", "Quantity (l_qty)", "ExtPrice (l_price)", "Discount (l_disc)", "Line# (CatID)", "ShipMode (Region)"]
         sample_html += f'<div class="overflow-x-auto"><table class="w-full text-left text-xs mt-3 text-gray-300 border border-gray-700 rounded-lg">'
-        sample_html += f'<thead class="bg-gray-800 text-gray-200"><tr>{"".join(f"<th class=\'py-2 px-3\'>{l}</th>" for l in tpch_labels[:len(header)])}</tr></thead><tbody>'
+        # Cells are built outside the f-strings: nested same-quote f-strings
+        # with backslashes need Python 3.12 (PEP 701); README supports 3.10.
+        header_cells = "".join("<th class='py-2 px-3'>" + l + "</th>" for l in tpch_labels[:len(header)])
+        sample_html += f'<thead class="bg-gray-800 text-gray-200"><tr>{header_cells}</tr></thead><tbody>'
         for rec in sample_records:
-            sample_html += f'<tr class="border-b border-gray-800 hover:bg-gray-800/40 font-mono">{"".join(f"<td class=\'py-1.5 px-3\'>{r}</td>" for r in rec)}</tr>'
+            row_cells = "".join("<td class='py-1.5 px-3'>" + r + "</td>" for r in rec)
+            sample_html += f'<tr class="border-b border-gray-800 hover:bg-gray-800/40 font-mono">{row_cells}</tr>'
         sample_html += f'</tbody></table></div>'
         
     run_timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -230,7 +188,7 @@ def generate_html(pqe, duck, simd, data_path, threads, output_html="benchmark_da
         <div class="flex items-center justify-between border-b border-gray-800 pb-6">
             <div>
                 <div class="flex items-center space-x-3">
-                    <span class="bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 px-3 py-1 rounded-full text-xs font-semibold uppercase tracking-wider">Official Industry Standard</span>
+                    <span class="bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 px-3 py-1 rounded-full text-xs font-semibold uppercase tracking-wider">TPC-H lineitem data, single-table queries</span>
                     <span class="bg-purple-500/20 text-purple-400 border border-purple-500/30 px-3 py-1 rounded-full text-xs font-semibold uppercase tracking-wider">AVX2 SIMD Accelerated</span>
                 </div>
                 <h1 class="text-4xl font-black text-transparent bg-clip-text bg-gradient-to-r from-blue-400 via-emerald-400 to-purple-400 mt-2">
@@ -252,7 +210,7 @@ def generate_html(pqe, duck, simd, data_path, threads, output_html="benchmark_da
             <div class="bg-gray-900/80 border border-gray-800 p-5 rounded-xl shadow-lg">
                 <div class="text-xs uppercase text-gray-500 font-semibold tracking-wider">Benchmark Standard</div>
                 <div class="text-2xl font-black text-emerald-400 mt-1">TPC-H (lineitem)</div>
-                <div class="text-xs text-gray-400 mt-1">Scale Factor 1.0 (~1 GB)</div>
+                <div class="text-xs text-gray-400 mt-1">{os.path.basename(data_path)}</div>
             </div>
             <div class="bg-gray-900/80 border border-gray-800 p-5 rounded-xl shadow-lg">
                 <div class="text-xs uppercase text-gray-500 font-semibold tracking-wider">Dataset Records</div>
@@ -261,7 +219,7 @@ def generate_html(pqe, duck, simd, data_path, threads, output_html="benchmark_da
             </div>
             <div class="bg-gray-900/80 border border-gray-800 p-5 rounded-xl shadow-lg">
                 <div class="text-xs uppercase text-gray-500 font-semibold tracking-wider">Hardware Threads</div>
-                <div class="text-2xl font-black text-amber-400 mt-1">{threads} Cores</div>
+                <div class="text-2xl font-black text-amber-400 mt-1">{threads} Threads</div>
                 <div class="text-xs text-gray-400 mt-1">Morsel chunking (100k rows)</div>
             </div>
             <div class="bg-gray-900/80 border border-gray-800 p-5 rounded-xl shadow-lg">
@@ -276,7 +234,7 @@ def generate_html(pqe, duck, simd, data_path, threads, output_html="benchmark_da
             <div class="p-5 border-b border-gray-800 flex items-center justify-between">
                 <div>
                     <h2 class="text-lg font-bold text-white">Analytical Query Latency Comparison</h2>
-                    <p class="text-xs text-gray-400 mt-0.5">Hover over any query ID to inspect its underlying SQL statement.</p>
+                    <p class="text-xs text-gray-400 mt-0.5">PQE wins {pqe_wins} of {compared} compared queries. Hover over any query ID to inspect its SQL.</p>
                 </div>
                 <div class="flex items-center space-x-2 text-xs text-gray-400">
                     <span class="inline-block w-2.5 h-2.5 rounded-full bg-emerald-400"></span> <span>PQE (Multi-Core)</span>
@@ -292,7 +250,7 @@ def generate_html(pqe, duck, simd, data_path, threads, output_html="benchmark_da
                             <th class="py-3.5 px-6">Description</th>
                             <th class="py-3.5 px-6 text-emerald-400">PQE (TN={threads})</th>
                             <th class="py-3.5 px-6 text-purple-400 bg-gray-900/40">{simd_header}</th>
-                            <th class="py-3.5 px-6 text-amber-400">DuckDB</th>
+                            <th class="py-3.5 px-6 text-amber-400">DuckDB (TN={threads})</th>
                             <th class="py-3.5 px-6">Winner</th>
                             <th class="py-3.5 px-6">Speedup</th>
                             <th class="py-3.5 px-6">Architectural Rationale</th>
@@ -312,16 +270,13 @@ def generate_html(pqe, duck, simd, data_path, threads, output_html="benchmark_da
             {sample_html}
         </div>
 
-        <!-- Architectural Insights -->
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs text-gray-400 bg-gray-900/40 border border-gray-800 p-5 rounded-xl">
-            <div>
-                <h4 class="font-bold text-gray-200 mb-1">Why PQE Outperforms DuckDB in Vectorized Scans</h4>
-                <p>PQE's C++20 engine is tightly coupled to the hardware: it executes compiled loops over contiguous columnar arrays without the overhead of query translation, intermediate Arrow record batch allocations, or abstraction layers.</p>
-            </div>
-            <div>
-                <h4 class="font-bold text-gray-200 mb-1">SIMD Intrinsics and Memory Wall Saturation</h4>
-                <p>By leveraging AVX2 instructions (<code class="text-purple-400">_mm256_loadu_ps</code>, <code class="text-purple-400">_mm256_mul_ps</code>, <code class="text-purple-400">_mm256_i32gather_ps</code>), PQE computes 8 floating-point values per CPU cycle. In full table scans (Q9), throughput saturates physical RAM memory bandwidth.</p>
-            </div>
+        <!-- Methodology -->
+        <div class="text-xs text-gray-400 bg-gray-900/40 border border-gray-800 p-5 rounded-xl space-y-1">
+            <h4 class="font-bold text-gray-200 mb-1">Methodology</h4>
+            <p>Both engines use {threads} threads. Every latency is the median of {repeat} timed runs after one untimed warm-up run, with the data already in memory (CSV loading is not timed).</p>
+            <p>Each PQE time covers the whole query, filter included; the PQE winner column uses the faster of PQE's scalar-parallel and SIMD variants.</p>
+            <p>Q1 is answered from row-count metadata by both engines and is not compared. On Q2, PQE materialises a selection vector of matching row IDs while DuckDB only counts them.</p>
+            <p>PQE stores Price and Discount as 32-bit floats and sums in double precision; DuckDB auto-detects the CSV columns (DOUBLE).</p>
         </div>
     </div>
 </body>
@@ -342,7 +297,10 @@ def main():
     parser.add_argument("--threads", type=int, default=4, help="Number of worker threads")
     parser.add_argument("--sf", type=float, default=1.0, help="TPC-H scale factor if generation is needed")
     parser.add_argument("--out", type=str, default="benchmark_dashboard.html", help="Output HTML report")
+    parser.add_argument("--exe", type=str, default=None, help="Path to pqe_engine (default: search build/bin)")
+    parser.add_argument("--repeat", type=int, default=5, help="Timed runs per query for both engines; the median is reported")
     args = parser.parse_args()
+    exe_path = find_engine(args.exe)
     
     # Auto-generate if missing
     if not os.path.exists(args.data):
@@ -350,14 +308,15 @@ def main():
         from generate_tpch_data import generate_tpch_dataset
         generate_tpch_dataset(scale_factor=args.sf, output_path=args.data)
         
-    pqe, simd = run_pqe(args.data, args.threads)
+    pqe, simd = run_pqe(args.data, args.threads, exe_path, args.repeat)
     if not pqe:
         print("Failed to run PQE Engine benchmark.")
         sys.exit(1)
         
-    duck = run_duckdb(args.data)
+    print(f"Running DuckDB baseline on {args.threads} threads...")
+    duck = run_duckdb(args.data, args.threads, repeat=args.repeat)
     
-    generate_html(pqe, duck, simd, args.data, args.threads, args.out)
+    generate_html(pqe, duck, simd, args.data, args.threads, args.repeat, args.out)
 
 if __name__ == "__main__":
     main()

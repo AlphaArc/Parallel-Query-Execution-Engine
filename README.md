@@ -149,7 +149,7 @@ python scripts/generate_sales_data.py --rows 1000000 --out data/sample/sales_1M.
 
 ### 3. Build & Compilation
 
-Configure and build the project using CMake. The build system will detect OpenMP and compile the static library `pqe_storage` alongside the main engine executable `pqe_engine`. It will also automatically inject `-mavx2` or `-march=native` on Intel/AMD platforms to unlock SIMD vectorization speeds.
+Configure and build the project using CMake. The build system will detect OpenMP and compile the static library `pqe_storage` alongside the main engine executable `pqe_engine`. It adds `-mavx2` (GCC/Clang) or `/arch:AVX2` (MSVC) when the compiler supports it; on AArch64 the NEON path is used. Builds default to **Release** when no build type is given, and the engine prints its build type and warns if it is unoptimised.
 
 **Windows (MinGW Makefiles)**:
 ```powershell
@@ -161,9 +161,12 @@ cmake --build build --config Release
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
+# macOS with Homebrew libomp: add -DOpenMP_ROOT=$(brew --prefix libomp) to the first command
 ```
 
-*Executable Output*: `build/bin/pqe_engine.exe` (or `build/bin/pqe_engine` on POSIX systems).
+*Executable Output*: `build/bin/pqe_engine.exe` (or `build/bin/pqe_engine` on POSIX systems; `build/bin/Release/` with Visual Studio).
+
+**Tests**: `ctest --test-dir build -C Release --output-on-failure` runs `correctness_test`, which checks every parallel and SIMD operator against the sequential reference on a synthetic 1M-row table at 1, 4 and 8 threads and several morsel sizes. CI (`.github/workflows/ci.yml`) runs it on Linux x86-64, Linux ARM64, macOS ARM64 and Windows MSVC.
 
 ---
 
@@ -172,12 +175,23 @@ cmake --build build --config Release
 Execute the query engine with configurable dataset paths, morsel chunk sizes, inspection flags, and thread counts:
 
 ```powershell
-# Run with TPC-H SF 1.0 (6 Million rows) on 8 threads
-.\build\bin\pqe_engine.exe --data data/tpch/lineitem_sf1.csv --threads 8 --run-queries
+# Run with TPC-H SF 1.0 (6 Million rows) on 8 threads, median of 5 runs per query
+.\build\bin\pqe_engine.exe --data data/tpch/lineitem_sf1.csv --threads 8 --repeat 5
 
 # Display command-line options and usage parameters
 .\build\bin\pqe_engine.exe --help
 ```
+
+| Option | Meaning |
+| :--- | :--- |
+| `-d, --data <csv>` | Input file. Must have the header `TransactionID,CustomerID,Quantity,Price,Discount,CategoryID,StoreRegion`; other layouts and malformed rows are rejected. |
+| `-t, --threads <n>` | Worker threads for the parallel queries (default 4). |
+| `-m, --morsel-size <rows>` | Rows per morsel for every parallel operator (default 100000). |
+| `-r, --repeat <n>` / `-w, --warmup <n>` | Timed runs per query (median reported, default 5) and untimed warm-up runs (default 1). |
+| `-i, --inspect <n>` | Print the first n rows (default 5). |
+| `--no-queries` | Load the data only. |
+
+In the parallel report, **T1 is the same parallel code run on one thread**, so speedup and efficiency measure thread scaling only. The scalar single-threaded reference (different algorithms: hash-map GROUP BY, non-SIMD filters) is printed as `Scalar Seq Ref`. Q1 is answered from the row count (no scan) and is excluded from comparisons.
 
 ---
 
@@ -192,9 +206,9 @@ Remove-Item -Recurse -Force build
 
 ---
 
-### 6. Official TPC-H Benchmark Shootout (vs DuckDB)
+### 6. Benchmark Against DuckDB
 
-The project evaluates analytical query execution against the industry-standard **TPC-H Decision Support Benchmark (`lineitem` table)**:
+The benchmark runs ten single-table queries over the TPC-H `lineitem` table (generated with DuckDB's `dbgen`). It is not a TPC-H benchmark run: TPC-H's 22 queries involve joins, which PQE does not implement.
 
 ```powershell
 # 1. Clone the repository
@@ -213,10 +227,20 @@ python scripts/generate_tpch_data.py --sf 1.0
 python scripts/run_benchmarks_and_report.py --data data/tpch/lineitem_sf1.csv --threads 8
 ```
 
-This automatically executes all 10 queries across:
-- **Baseline Sequential (T1)**
-- **Parallel Multi-Core (TN = 8 Threads)**
-- **Hardware SIMD Vectorization (AVX2)**
-- **DuckDB Baseline**
+Both engines get the same thread count (`SET threads` in DuckDB), one warm-up run and the median of `--repeat` timed runs per query, with data already in memory. Every PQE time covers the whole query, filter included. `run_scalability_sweep.py --threads 1 2 4 8` produces the strong-scaling dashboard. The scripts find the engine under `build/bin/` or take `--exe`.
 
-The harness calculates speedups, hardware cycle expenditures via `__rdtsc()`, verifies zero-leak memory deallocation, and generates an interactive, styled HTML dashboard (`benchmark_dashboard.html`).
+**Example result** (TPC-H SF1 lineitem, 6,001,215 rows, AMD Ryzen 7 2700, Windows 11, MinGW GCC 16 Release, DuckDB via Python, 8 threads each, median of 7):
+
+| Query | PQE best (ms) | DuckDB (ms) |
+| :--- | ---: | ---: |
+| Q2 two-predicate filter | 3.6 | 8.5 |
+| Q3 filter + COUNT/SUM/AVG/MIN/MAX | 9.6 | 16.0 |
+| Q4 GROUP BY (7 groups) | 5.3 | 28.2 |
+| Q5 filter + net sales | 9.1 | 13.5 |
+| Q6 filter + COUNT | 2.9 | 4.8 |
+| Q7 two-predicate filter + aggregates | 4.1 | 12.3 |
+| Q8 filter + GROUP BY | 11.7 | 19.9 |
+| Q9 full-table net sales | 2.2 | 7.3 |
+| Q10 filter + SUM | 1.5 | 5.0 |
+
+Caveats: these are ten narrow single-table queries with no joins, run on one machine; PQE runs hand-specialised kernels per query, while DuckDB plans general SQL and its timings include the Python client call. PQE stores Price/Discount as 32-bit floats (sums in double), and DuckDB auto-detects DOUBLE columns. On Q2, PQE builds a selection vector while DuckDB only counts. Thread scaling at 8 threads ranges from about 2x (filter-heavy Q3/Q5) to about 6x (GROUP BY Q4).

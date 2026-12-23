@@ -66,3 +66,7 @@ data/scale/
 benchmark_dashboard.html
 *.html
 !data/output_sample/*.html
+
+# Python bytecode
+__pycache__/
+*.pyc

@@ -10,7 +10,10 @@ namespace pqe::execution::parallel {
 
     class OmpScan {
     public:
-        explicit OmpScan(const storage::ColumnarTable& table) noexcept;
+        // morsel_size: rows per work unit handed to a thread (also the chunk
+        // size when iterating over a selection vector).
+        explicit OmpScan(const storage::ColumnarTable& table,
+                       std::size_t morsel_size = pqe::DEFAULT_MORSEL_SIZE) noexcept;
 
         // Functional scan: executes a callback per row in parallel across threads.
         // NOTE: callback must be thread-safe!
@@ -18,6 +21,7 @@ namespace pqe::execution::parallel {
 
     private:
         const storage::ColumnarTable& table_;
+        std::size_t morsel_size_;
     };
 
 } // namespace pqe::execution::parallel

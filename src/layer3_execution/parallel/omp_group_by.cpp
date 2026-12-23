@@ -31,15 +31,15 @@ namespace pqe::execution::parallel {
         constexpr std::size_t FAST_SLOT_CAPACITY = 256;
     }
 
-    OmpGroupBy::OmpGroupBy(const storage::ColumnarTable& table) noexcept
-        : table_(table) {}
+    OmpGroupBy::OmpGroupBy(const storage::ColumnarTable& table, std::size_t morsel_size) noexcept
+        : table_(table), morsel_size_(morsel_size == 0 ? pqe::DEFAULT_MORSEL_SIZE : morsel_size) {}
 
     std::unordered_map<std::int32_t, GroupMetrics> OmpGroupBy::group_by_category() const {
         const auto cats = table_.category_ids();
         const auto qty = table_.quantities();
         const auto prices = table_.prices();
         
-        storage::MorselAllocator allocator(table_.row_count(), pqe::DEFAULT_MORSEL_SIZE);
+        storage::MorselAllocator allocator(table_.row_count(), morsel_size_);
         
         // Direct-Mapped Flat Array Aggregation for Low-to-Medium Cardinality Keys
         std::vector<std::array<FastGroupSlot, FAST_SLOT_CAPACITY>> thread_slots;
@@ -116,6 +116,8 @@ namespace pqe::execution::parallel {
         std::vector<std::array<FastGroupSlot, FAST_SLOT_CAPACITY>> thread_slots;
         std::vector<std::unordered_map<std::int32_t, GroupMetrics>> thread_overflows;
         
+        const auto chunk = static_cast<int>(std::min<std::size_t>(morsel_size_, 1u << 30));
+        
         #pragma omp parallel
         {
             int thread_id = omp_get_thread_num();
@@ -130,8 +132,8 @@ namespace pqe::execution::parallel {
             auto& local_slots = thread_slots[thread_id];
             auto& local_overflow = thread_overflows[thread_id];
             
-            #pragma omp for schedule(dynamic, 10000)
-            for (std::size_t i = 0; i < selection.size(); ++i) {
+            #pragma omp for schedule(dynamic, chunk)
+            for (std::int64_t i = 0; i < static_cast<std::int64_t>(selection.size()); ++i) { // signed: MSVC OpenMP 2.0
                 row_id_t r = selection[i];
                 std::int32_t c = cats[r];
                 if (static_cast<std::uint32_t>(c) < FAST_SLOT_CAPACITY) {
