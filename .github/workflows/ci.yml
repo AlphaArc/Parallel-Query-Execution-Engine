@@ -9,9 +9,8 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-# macOS runs in macos.yml (pull requests and manual runs only): hosted macOS
-# arm64 runners are often unavailable, and a job that never gets a runner
-# fails the whole run.
+# No macOS job: hosted macOS arm64 runners were often never acquired, which
+# cancelled the job and failed the run. ARM64/NEON is covered by Linux ARM64.
 jobs:
   build-and-test:
     name: ${{ matrix.name }}

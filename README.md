@@ -110,7 +110,7 @@ sudo apt update
 sudo apt install build-essential cmake python3 python3-pip libomp-dev
 ```
 
-**macOS** (via Homebrew):
+**macOS** (via Homebrew; builds have worked but macOS is not tested in CI):
 ```bash
 brew install cmake python gcc libomp
 ```
@@ -166,7 +166,7 @@ cmake --build build --config Release
 
 *Executable Output*: `build/bin/pqe_engine.exe` (or `build/bin/pqe_engine` on POSIX systems; `build/bin/Release/` with Visual Studio).
 
-**Tests**: `ctest --test-dir build -C Release --output-on-failure` runs `correctness_test`, which checks every parallel and SIMD operator against the sequential reference on a synthetic 1M-row table at 1, 4 and 8 threads and several morsel sizes. CI (`.github/workflows/ci.yml`) runs it on Linux x86-64, Linux ARM64, macOS ARM64 and Windows MSVC.
+**Tests**: `ctest --test-dir build -C Release --output-on-failure` runs two suites: `correctness_test`, which checks every parallel and SIMD operator against the sequential reference on a synthetic 1M-row table at 1, 4 and 8 threads and several morsel sizes, and `query_layer_test`, which checks the generic query engine against the same operators and a row-by-row reference. CI (`.github/workflows/ci.yml`) runs both on Linux x86-64 (AVX2), Linux ARM64 (NEON) and Windows MSVC (AVX2).
 
 ---
 
