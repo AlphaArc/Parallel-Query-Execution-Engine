@@ -43,60 +43,81 @@ namespace pqe::query {
             return fp ? cmp(a.f, b.f) : cmp(a.i, b.i);
         }
 
+        // `column(i)` returns the value of column i for the current row.
+        template <class Column>
+        Value evaluate_scalar(const Expr& e, const Column& column) {
+            switch (e.kind) {
+                case ExprKind::LITERAL:
+                    return e.literal;
+                case ExprKind::COLUMN:
+                    return column(e.column_index);
+                case ExprKind::CAST: {
+                    const Value v = evaluate_scalar(*e.children[0], column);
+                    return v.null ? Value::null_of(e.type) : cast_value(v, e.type);
+                }
+                case ExprKind::ARITH: {
+                    const Value a = evaluate_scalar(*e.children[0], column);
+                    const Value b = evaluate_scalar(*e.children[1], column);
+                    if (a.null || b.null) return Value::null_of(e.type);
+                    if (e.type == LogicalType::INT64) {
+                        const auto x = static_cast<std::uint64_t>(a.i);
+                        const auto y = static_cast<std::uint64_t>(b.i);
+                        switch (e.arith) {
+                            case ArithOp::ADD: return Value::int64(wrap(x + y));
+                            case ArithOp::SUB: return Value::int64(wrap(x - y));
+                            case ArithOp::MUL: return Value::int64(wrap(x * y));
+                            case ArithOp::DIV: break;   // division is always FLOAT64
+                        }
+                        return Value::int64(0);
+                    }
+                    switch (e.arith) {
+                        case ArithOp::ADD: return Value::float64(a.f + b.f);
+                        case ArithOp::SUB: return Value::float64(a.f - b.f);
+                        case ArithOp::MUL: return Value::float64(a.f * b.f);
+                        case ArithOp::DIV: return Value::float64(a.f / b.f);
+                    }
+                    return Value::float64(0.0);
+                }
+                case ExprKind::COMPARE: {
+                    const Value a = evaluate_scalar(*e.children[0], column);
+                    const Value b = evaluate_scalar(*e.children[1], column);
+                    if (a.null || b.null) return Value::null_of(LogicalType::BOOL);
+                    return Value::boolean(compare_values(e.cmp, a, b));
+                }
+                case ExprKind::AND:
+                case ExprKind::OR: {
+                    // The absorbing value (false for AND, true for OR) decides the
+                    // result even when the other side is NULL.
+                    const bool absorbing = e.kind == ExprKind::OR;
+                    const Value a = evaluate_scalar(*e.children[0], column);
+                    const Value b = evaluate_scalar(*e.children[1], column);
+                    if (!a.null && (a.i != 0) == absorbing) return Value::boolean(absorbing);
+                    if (!b.null && (b.i != 0) == absorbing) return Value::boolean(absorbing);
+                    if (a.null || b.null) return Value::null_of(LogicalType::BOOL);
+                    return Value::boolean(!absorbing);
+                }
+                case ExprKind::NOT: {
+                    const Value a = evaluate_scalar(*e.children[0], column);
+                    return a.null ? a : Value::boolean(a.i == 0);
+                }
+            }
+            return Value{};
+        }
+
     } // namespace
 
     Value evaluate_row(const Expr& e, const storage::ColumnarTable* table, row_id_t row) {
-        switch (e.kind) {
-            case ExprKind::LITERAL:
-                return e.literal;
-            case ExprKind::COLUMN: {
-                const auto view = table->column(e.column_index);
-                return dispatch_type(view.type, [&](auto tag) {
-                    using T = typename decltype(tag)::type;
-                    return value_from<T>(view.as<T>()[row]);
-                });
-            }
-            case ExprKind::CAST:
-                return cast_value(evaluate_row(*e.children[0], table, row), e.type);
-            case ExprKind::ARITH: {
-                const Value a = evaluate_row(*e.children[0], table, row);
-                const Value b = evaluate_row(*e.children[1], table, row);
-                if (e.type == LogicalType::INT64) {
-                    const auto x = static_cast<std::uint64_t>(a.i);
-                    const auto y = static_cast<std::uint64_t>(b.i);
-                    switch (e.arith) {
-                        case ArithOp::ADD: return Value::int64(wrap(x + y));
-                        case ArithOp::SUB: return Value::int64(wrap(x - y));
-                        case ArithOp::MUL: return Value::int64(wrap(x * y));
-                        case ArithOp::DIV: break;   // division is always FLOAT64
-                    }
-                    return Value::int64(0);
-                }
-                switch (e.arith) {
-                    case ArithOp::ADD: return Value::float64(a.f + b.f);
-                    case ArithOp::SUB: return Value::float64(a.f - b.f);
-                    case ArithOp::MUL: return Value::float64(a.f * b.f);
-                    case ArithOp::DIV: return Value::float64(a.f / b.f);
-                }
-                return Value::float64(0.0);
-            }
-            case ExprKind::COMPARE:
-                return Value::boolean(compare_values(e.cmp, evaluate_row(*e.children[0], table, row),
-                                                     evaluate_row(*e.children[1], table, row)));
-            case ExprKind::AND: {
-                const bool a = evaluate_row(*e.children[0], table, row).i != 0;
-                const bool b = evaluate_row(*e.children[1], table, row).i != 0;
-                return Value::boolean(a && b);
-            }
-            case ExprKind::OR: {
-                const bool a = evaluate_row(*e.children[0], table, row).i != 0;
-                const bool b = evaluate_row(*e.children[1], table, row).i != 0;
-                return Value::boolean(a || b);
-            }
-            case ExprKind::NOT:
-                return Value::boolean(evaluate_row(*e.children[0], table, row).i == 0);
-        }
-        return Value{};
+        return evaluate_scalar(e, [table, row](std::size_t c) {
+            const auto view = table->column(c);
+            return dispatch_type(view.type, [&](auto tag) {
+                using T = typename decltype(tag)::type;
+                return value_from<T>(view.as<T>()[row]);
+            });
+        });
+    }
+
+    Value evaluate_values(const Expr& e, std::span<const Value> values) {
+        return evaluate_scalar(e, [values](std::size_t c) { return values[c]; });
     }
 
     // ------------------------------------------------------------------ Binder

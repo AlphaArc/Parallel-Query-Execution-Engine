@@ -12,14 +12,20 @@
 #include "pqe/layer3_execution/parallel/omp_group_by.hpp"
 #include "pqe/layer2_planner/benchmark_queries.hpp"
 #include "pqe/layer2_planner/planner.hpp"
+#include "pqe/layer2_planner/sql_parser.hpp"
 #include "pqe/layer3_execution/pipeline/executor.hpp"
 #include "pqe/layer5_telemetry/telemetry.hpp"
 #include "pqe/layer5_telemetry/speedup_calculator.hpp"
 #include <omp.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <exception>
+#include <fstream>
 #include <functional>
 #include <memory>
+#include <sstream>
+#include <string>
 #include <iostream>
 #include <iomanip>
 #include <string_view>
@@ -67,6 +73,10 @@ namespace {
                   << "  --vector-size <rows>      Rows per vector in the generic engine (1-65536, default: 2048)\n"
                   << "  --no-dense-groups         Generic GROUP BY always hashes (no direct array for small keys)\n"
                   << "  --explain                 Print the generic engine's plan for each query\n"
+                  << "  --sql <query>             Run a SQL query instead of the benchmark suite\n"
+                  << "  --sql-file <file>         Run the ;-separated SQL queries in a file\n"
+                  << "  --sql-format <name>       table (default) or tsv (all rows, full precision)\n"
+                  << "  --max-rows <num>          Rows shown per query in table format (default: 50)\n"
                   << "  --no-queries              Load the data only, skip the query suite\n";
     }
 
@@ -213,6 +223,93 @@ namespace {
         }
     }
 
+    struct SqlConfig {
+        std::vector<std::string> queries;
+        bool tsv{false};
+        std::size_t max_rows{50};
+    };
+
+    std::string format_value(const pqe::query::Value& v, int digits) {
+        if (v.null || !pqe::is_floating(v.type)) return v.to_string();
+        char buf[40];
+        std::snprintf(buf, sizeof buf, "%.*g", digits, v.f);
+        return buf;
+    }
+
+    // Full precision, and floats always look like floats: 3 is printed as 3.0.
+    std::string format_tsv(const pqe::query::Value& v) {
+        std::string s = format_value(v, 17);
+        const bool whole = s.find_first_not_of("-0123456789") == std::string::npos;
+        if (!v.null && pqe::is_floating(v.type) && whole) s += ".0";
+        return s;
+    }
+
+    void print_table(const pqe::execution::pipeline::QueryResult& r, std::size_t max_rows) {
+        const std::size_t shown = std::min(max_rows, r.rows.size());
+        std::vector<std::vector<std::string>> cells(shown + 1);
+        std::vector<std::size_t> width;
+        for (const auto& c : r.columns) {
+            cells[0].push_back(c.name);
+            width.push_back(c.name.size());
+        }
+        for (std::size_t i = 0; i < shown; ++i) {
+            for (std::size_t c = 0; c < r.columns.size(); ++c) {
+                cells[i + 1].push_back(format_value(r.rows[i][c], 10));
+                width[c] = std::max(width[c], cells[i + 1][c].size());
+            }
+        }
+        for (std::size_t i = 0; i < cells.size(); ++i) {
+            for (std::size_t c = 0; c < width.size(); ++c) {
+                std::cout << (c ? " | " : "") << std::right << std::setw(static_cast<int>(width[c])) << cells[i][c];
+            }
+            std::cout << "\n";
+            if (i > 0) continue;
+            for (std::size_t c = 0; c < width.size(); ++c) std::cout << (c ? "-+-" : "") << std::string(width[c], '-');
+            std::cout << "\n";
+        }
+        if (shown < r.rows.size()) std::cout << "... " << r.rows.size() - shown << " more rows (--max-rows)\n";
+    }
+
+    // Runs each query with the generic engine. A failed query prints its error
+    // and the rest still run; returns false if any failed. The "[SQL] n ok" and
+    // "[SQL] n error" lines are parsed by scripts/fuzz_duckdb.py.
+    bool run_sql(const pqe::storage::ColumnarTable& table, const RunConfig& cfg, const SqlConfig& sql) {
+        using namespace pqe::execution::pipeline;
+        const auto& schema = pqe::storage::ColumnarTable::schema();
+        omp_set_num_threads(cfg.threads);
+        bool all_ok = true;
+        for (std::size_t i = 0; i < sql.queries.size(); ++i) {
+            const std::string& text = sql.queries[i];
+            const std::string tag = "[SQL] " + std::to_string(i + 1);
+            if (!sql.tsv) std::cout << "\n" << tag << ": " << text << "\n";
+            try {
+                const auto start = std::chrono::steady_clock::now();
+                const auto plan = pqe::query::plan_query(pqe::query::parse_sql(text, schema), schema);
+                const auto result = execute(plan, table, {cfg.vector_size, cfg.morsel_size, cfg.dense_groups});
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                if (cfg.explain) std::cout << "[PLAN] " << plan.explain(schema) << "\n";
+                if (sql.tsv) {
+                    std::cout << tag << " ok " << result.rows.size() << "\n";
+                    for (const auto& row : result.rows) {
+                        for (std::size_t c = 0; c < row.size(); ++c) std::cout << (c ? "\t" : "") << format_tsv(row[c]);
+                        std::cout << "\n";
+                    }
+                } else {
+                    print_table(result, sql.max_rows);
+                    std::cout << "(" << result.rows.size() << (result.rows.size() == 1 ? " row, " : " rows, ")
+                              << std::fixed << std::setprecision(2) << ms << " ms)\n";
+                }
+            } catch (const pqe::query::ParseError& e) {
+                all_ok = false;
+                std::cout << tag << " error at character " << e.position() + 1 << ": " << e.what() << "\n";
+            } catch (const std::exception& e) {
+                all_ok = false;
+                std::cout << tag << " error: " << e.what() << "\n";
+            }
+        }
+        return all_ok;
+    }
+
     void run_benchmark(const pqe::storage::ColumnarTable& table, const RunConfig& cfg) {
         if (cfg.engine == Engine::GENERIC) {
             run_generic(table, cfg, {});
@@ -285,6 +382,7 @@ int main(int argc, char* argv[]) {
     std::size_t vector_size = pqe::execution::pipeline::DEFAULT_VECTOR_SIZE;
     bool explain = false;
     bool dense_groups = true;
+    SqlConfig sql;
 
     const std::vector<std::string_view> args(argv + 1, argv + argc);
     for (std::size_t i = 0; i < args.size(); ++i) {
@@ -319,6 +417,29 @@ int main(int argc, char* argv[]) {
                           << pqe::execution::pipeline::MAX_VECTOR_SIZE << "\n";
                 return 1;
             }
+        } else if (args[i] == "--sql" && i + 1 < args.size()) {
+            auto statements = pqe::query::split_statements(args[++i]);
+            sql.queries.insert(sql.queries.end(), statements.begin(), statements.end());
+        } else if (args[i] == "--sql-file" && i + 1 < args.size()) {
+            const std::string path(args[++i]);
+            std::ifstream file(path, std::ios::binary);
+            if (!file) {
+                std::cerr << "[ERROR] Could not open SQL file '" << path << "'\n";
+                return 1;
+            }
+            std::ostringstream text;
+            text << file.rdbuf();
+            auto statements = pqe::query::split_statements(text.str());
+            sql.queries.insert(sql.queries.end(), statements.begin(), statements.end());
+        } else if (args[i] == "--sql-format" && i + 1 < args.size()) {
+            const auto name = args[++i];
+            if (name != "table" && name != "tsv") {
+                std::cerr << "[ERROR] --sql-format must be table or tsv\n";
+                return 1;
+            }
+            sql.tsv = name == "tsv";
+        } else if (args[i] == "--max-rows" && i + 1 < args.size()) {
+            sql.max_rows = static_cast<std::size_t>(std::stoull(std::string(args[++i])));
         } else if (args[i] == "--no-dense-groups") {
             dense_groups = false;
         } else if (args[i] == "--explain") {
@@ -383,6 +504,12 @@ int main(int argc, char* argv[]) {
     std::cout << "  -> Columnar Memory Allocated: " << std::fixed << std::setprecision(2) << memory_mb << " MB\n";
     std::cout << "  -> Ingestion Latency: " << parse_duration_ms << " ms ("
               << std::fixed << std::setprecision(0) << throughput_rows_sec << " rows/sec)\n";
+
+    if (!sql.queries.empty()) {
+        std::cout << "---------------------------------------------------------------\n";
+        const RunConfig cfg{num_threads, morsel_size, warmup, repeat, Engine::GENERIC, vector_size, explain, dense_groups};
+        return run_sql(table, cfg, sql) ? 0 : 1;
+    }
 
     // Step 3: Inspect sample rows
     if (inspect_count > 0 && !table.empty()) {

@@ -5,6 +5,7 @@
 namespace pqe::query {
 
     std::string Value::to_string() const {
+        if (null) return "NULL";
         std::ostringstream os;
         switch (type) {
             case LogicalType::BOOL:    os << (i ? "true" : "false"); break;
@@ -14,6 +15,33 @@ namespace pqe::query {
             case LogicalType::FLOAT64: os << f; break;
         }
         return os.str();
+    }
+
+    bool same_expr(const Expr& a, const Expr& b) noexcept {
+        if (a.kind != b.kind || a.children.size() != b.children.size()) return false;
+        switch (a.kind) {
+            case ExprKind::COLUMN: {
+                if (a.column_name.size() != b.column_name.size()) return false;
+                for (std::size_t i = 0; i < a.column_name.size(); ++i) {
+                    char x = a.column_name[i], y = b.column_name[i];
+                    if (x >= 'A' && x <= 'Z') x = static_cast<char>(x - 'A' + 'a');
+                    if (y >= 'A' && y <= 'Z') y = static_cast<char>(y - 'A' + 'a');
+                    if (x != y) return false;
+                }
+                break;
+            }
+            case ExprKind::LITERAL: if (!(a.literal == b.literal)) return false; break;
+            case ExprKind::COMPARE: if (a.cmp != b.cmp) return false; break;
+            case ExprKind::ARITH:   if (a.arith != b.arith) return false; break;
+            case ExprKind::CAST:    if (a.type != b.type) return false; break;
+            case ExprKind::AND:
+            case ExprKind::OR:
+            case ExprKind::NOT: break;
+        }
+        for (std::size_t i = 0; i < a.children.size(); ++i) {
+            if (!same_expr(*a.children[i], *b.children[i])) return false;
+        }
+        return true;
     }
 
     const char* op_symbol(CompareOp op) noexcept {

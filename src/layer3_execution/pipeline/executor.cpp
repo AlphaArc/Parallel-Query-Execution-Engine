@@ -1,5 +1,6 @@
 #include "pqe/layer3_execution/pipeline/executor.hpp"
 
+#include "pqe/layer2_planner/binder.hpp"
 #include "pqe/layer3_execution/pipeline/expression_executor.hpp"
 
 #include <omp.h>
@@ -47,6 +48,8 @@ namespace pqe::execution::pipeline {
 
         Value finalize(const BoundAggregate& a, const AggState& s) {
             const bool fp = a.output_type == LogicalType::FLOAT64;
+            const bool is_count = a.kind == AggKind::COUNT_STAR || a.kind == AggKind::COUNT;
+            if (s.count == 0 && !is_count) return Value::null_of(a.output_type);   // no input rows
             switch (a.kind) {
                 case AggKind::COUNT_STAR:
                 case AggKind::COUNT:
@@ -54,13 +57,10 @@ namespace pqe::execution::pipeline {
                 case AggKind::SUM:
                     return fp ? Value::float64(s.fsum) : Value::int64(static_cast<std::int64_t>(s.isum));
                 case AggKind::MIN:
-                    if (s.count == 0) return fp ? Value::float64(0.0) : Value::int64(0);
                     return fp ? Value::float64(s.fmin) : Value::int64(s.imin);
                 case AggKind::MAX:
-                    if (s.count == 0) return fp ? Value::float64(0.0) : Value::int64(0);
                     return fp ? Value::float64(s.fmax) : Value::int64(s.imax);
                 case AggKind::AVG: {
-                    if (s.count == 0) return Value::float64(0.0);
                     const double total = a.input_type == LogicalType::FLOAT64
                                              ? s.fsum
                                              : static_cast<double>(static_cast<std::int64_t>(s.isum));
@@ -428,30 +428,94 @@ namespace pqe::execution::pipeline {
             void end_morsel(Local& l, std::size_t m) { partials[m] = l.current; }
         };
 
+        // Total order for sorting: numbers, then NaN, then NULL (as DuckDB
+        // does for ascending order). std::sort needs NaN to have a place.
         int compare_values(const Value& a, const Value& b) noexcept {
+            if (a.null || b.null) return static_cast<int>(a.null) - static_cast<int>(b.null);
             if (is_floating(a.type) || is_floating(b.type)) {
                 const double x = a.as_double(), y = b.as_double();
+                const bool xn = x != x, yn = y != y;
+                if (xn || yn) return static_cast<int>(xn) - static_cast<int>(yn);
                 return x < y ? -1 : (y < x ? 1 : 0);
             }
             return a.i < b.i ? -1 : (b.i < a.i ? 1 : 0);
         }
 
-        void apply_order_and_limit(const PhysicalPlan& plan, QueryResult& r) {
-            if (r.is_row_ids) {
+        // Sorted and limited order of `n` input rows; key(i, k) is sort key k of
+        // row i. Ties keep the input order, so results are deterministic.
+        template <class Key>
+        std::vector<std::uint32_t> order_rows(const PhysicalPlan& plan, std::size_t n, const Key& key) {
+            const std::size_t keep = plan.limit ? std::min(n, *plan.limit) : n;
+            const std::size_t nk = plan.order_by.size();
+            std::vector<std::uint32_t> order(nk == 0 ? keep : n);
+            for (std::size_t i = 0; i < order.size(); ++i) order[i] = static_cast<std::uint32_t>(i);
+            if (nk == 0) return order;
+
+            std::vector<Value> keys(n * nk);
+            #pragma omp parallel for schedule(static)
+            for (std::int64_t i = 0; i < static_cast<std::int64_t>(n); ++i) {
+                for (std::size_t k = 0; k < nk; ++k) keys[static_cast<std::size_t>(i) * nk + k] = key(static_cast<std::size_t>(i), k);
+            }
+            std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(keep), order.end(),
+                              [&](std::uint32_t x, std::uint32_t y) {
+                for (std::size_t k = 0; k < nk; ++k) {
+                    const int c = compare_values(keys[x * nk + k], keys[y * nk + k]);
+                    if (c != 0) return plan.order_by[k].ascending ? c < 0 : c > 0;
+                }
+                return x < y;
+            });
+            order.resize(keep);
+            return order;
+        }
+
+        // HAVING -> ORDER BY -> LIMIT -> SELECT list on the pipeline's result.
+        void finish_result(const PhysicalPlan& plan, const storage::ColumnarTable& table, QueryResult& r) {
+            if (r.is_row_ids && plan.projections.empty()) {
                 if (!plan.order_by.empty() && !plan.order_by[0].ascending) std::reverse(r.row_ids.begin(), r.row_ids.end());
                 if (plan.limit && r.row_ids.size() > *plan.limit) r.row_ids.resize(*plan.limit);
                 return;
             }
-            if (!plan.order_by.empty()) {
-                std::stable_sort(r.rows.begin(), r.rows.end(), [&](const auto& x, const auto& y) {
-                    for (const auto& k : plan.order_by) {
-                        const int c = compare_values(x[k.column], y[k.column]);
-                        if (c != 0) return k.ascending ? c < 0 : c > 0;
+            if (r.is_row_ids) {
+                const std::vector<row_id_t> ids = std::move(r.row_ids);
+                const auto order = order_rows(plan, ids.size(), [&](std::size_t i, std::size_t k) {
+                    const auto& o = plan.order_by[k];
+                    return o.expr ? query::evaluate_row(*o.expr, &table, ids[i]) : Value::int64(ids[i]);
+                });
+                r.row_ids.clear();
+                r.is_row_ids = false;
+                r.rows.resize(order.size());
+                #pragma omp parallel for schedule(static)
+                for (std::int64_t i = 0; i < static_cast<std::int64_t>(order.size()); ++i) {
+                    auto& row = r.rows[static_cast<std::size_t>(i)];
+                    row.reserve(plan.projections.size());
+                    for (const auto& e : plan.projections) {
+                        row.push_back(query::evaluate_row(*e, &table, ids[order[static_cast<std::size_t>(i)]]));
                     }
-                    return false;
+                }
+                return;
+            }
+            if (plan.having) {
+                std::erase_if(r.rows, [&](const auto& row) {
+                    const Value keep = query::evaluate_values(*plan.having, row);
+                    return keep.null || keep.i == 0;
                 });
             }
-            if (plan.limit && r.rows.size() > *plan.limit) r.rows.resize(*plan.limit);
+            const auto order = order_rows(plan, r.rows.size(), [&](std::size_t i, std::size_t k) {
+                const auto& o = plan.order_by[k];
+                return o.expr ? query::evaluate_values(*o.expr, r.rows[i]) : r.rows[i][o.column];
+            });
+            std::vector<std::vector<Value>> rows;
+            rows.reserve(order.size());
+            for (const std::uint32_t i : order) {
+                if (plan.projections.empty()) {
+                    rows.push_back(std::move(r.rows[i]));
+                    continue;
+                }
+                auto& row = rows.emplace_back();
+                row.reserve(plan.projections.size());
+                for (const auto& e : plan.projections) row.push_back(query::evaluate_values(*e, r.rows[i]));
+            }
+            r.rows = std::move(rows);
         }
 
     } // namespace
@@ -530,7 +594,7 @@ namespace pqe::execution::pipeline {
             }
         }
 
-        apply_order_and_limit(plan, r);
+        finish_result(plan, table, r);
         return r;
     }
 
@@ -563,7 +627,7 @@ namespace pqe::execution::pipeline {
             for (std::size_t c = 0; c < rows[r].size(); ++c) {
                 os << (c ? " | " : "");
                 const Value& v = rows[r][c];
-                if (is_floating(v.type)) os << std::fixed << std::setprecision(2) << v.f;
+                if (is_floating(v.type) && !v.null) os << std::fixed << std::setprecision(2) << v.f;
                 else os << v.to_string();
             }
             os << "\n";

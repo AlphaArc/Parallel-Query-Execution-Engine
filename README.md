@@ -166,7 +166,7 @@ cmake --build build --config Release
 
 *Executable Output*: `build/bin/pqe_engine.exe` (or `build/bin/pqe_engine` on POSIX systems; `build/bin/Release/` with Visual Studio).
 
-**Tests**: `ctest --test-dir build -C Release --output-on-failure` runs two suites: `correctness_test`, which checks every parallel and SIMD operator against the sequential reference on a synthetic 1M-row table at 1, 4 and 8 threads and several morsel sizes, and `query_layer_test`, which checks the generic query engine against the same operators and a row-by-row reference. CI (`.github/workflows/ci.yml`) runs both on Linux x86-64 (AVX2), Linux ARM64 (NEON) and Windows MSVC (AVX2).
+**Tests**: `ctest --test-dir build -C Release --output-on-failure` runs three suites: `correctness_test`, which checks every parallel and SIMD operator against the sequential reference on a synthetic 1M-row table at 1, 4 and 8 threads and several morsel sizes; `query_layer_test`, which checks the generic query engine against the same operators and a row-by-row reference; and `sql_test`, which checks the SQL front end. CI (`.github/workflows/ci.yml`) runs them on Linux x86-64 (AVX2), Linux ARM64 (NEON) and Windows MSVC (AVX2).
 
 ---
 
@@ -193,6 +193,10 @@ Execute the query engine with configurable dataset paths, morsel chunk sizes, in
 | `--vector-size <rows>` | Rows per vector in the generic engine, 1-65536 (default 2048). |
 | `--no-dense-groups` | Generic GROUP BY always hashes keys (disables the direct-array path for small integer keys). |
 | `--explain` | Print the generic engine's plan for each query. |
+| `--sql "<query>"` | Run a SQL query (or several, separated by `;`) instead of the benchmark suite. |
+| `--sql-file <file>` | Run the SQL queries in a file. |
+| `--sql-format table\|tsv` | `table` (default), or `tsv`: all rows at full precision. |
+| `--max-rows <n>` | Rows shown per query in table format (default 50). |
 | `--no-queries` | Load the data only. |
 
 In the parallel report, **T1 is the same parallel code run on one thread**, so speedup and efficiency measure thread scaling only. The scalar single-threaded reference (different algorithms: hash-map GROUP BY, non-SIMD filters) is printed as `Scalar Seq Ref`. Q1 is answered from the row count (no scan) and is excluded from comparisons.
@@ -217,6 +221,24 @@ std::cout << result.to_string();
 - Each morsel is processed in vectors of 2048 rows (8 KiB per column, so it stays in L1). Type and operator dispatch happens once per vector, not per row.
 - Results are deterministic: partial results are combined in morsel order, so floating-point sums are bit-identical at any thread count.
 - `tests/query_layer_test.cpp` checks Q1-Q10 against the sequential operators, and random expressions and queries against a scalar reference.
+
+#### SQL
+
+```powershell
+.\build\bin\pqe_engine.exe --data data/tpch/lineitem_sf1.csv --threads 8 --explain --sql "SELECT CategoryID, SUM(Price * (1 - Discount)) AS revenue FROM lineitem WHERE Quantity BETWEEN 10 AND 40 GROUP BY CategoryID HAVING COUNT(*) > 100000 ORDER BY revenue DESC"
+```
+
+A hand-written recursive-descent parser turns a single-table `SELECT` into the same plans the C++ API builds, so SQL runs on the generic engine.
+
+- Supported: expressions in the SELECT list (also over aggregates), `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `BETWEEN`, `IN (list)`, and `CAST` to `DOUBLE`, `FLOAT` or `REAL`. `GROUP BY` and `ORDER BY` accept expressions, output names and positions.
+- Not supported yet: joins, subqueries, `DISTINCT`, `OFFSET`, `NULL` literals and strings, so the `StoreRegion` column cannot be queried and `SELECT *` leaves it out.
+- The table is called `lineitem` or `sales`. `Price` and `Discount` are stored as 32-bit floats; arithmetic is 64-bit. Integer arithmetic wraps on overflow, and comparisons with NaN follow IEEE 754.
+
+`scripts/fuzz_duckdb.py` (needs `pip install duckdb`) generates random queries and checks that PQE and DuckDB give the same answers under several thread counts, vector sizes and morsel sizes. It also sends corrupted SQL to check that the parser reports errors instead of crashing.
+
+```powershell
+python scripts/fuzz_duckdb.py --queries 1000 --seed 1
+```
 
 `scripts/run_vector_size_sweep.py` measures the generic engine against the hand-written kernels across vector sizes. Results from one machine: [`docs/results/2026-12-23-vector-size-sweep.md`](docs/results/2026-12-23-vector-size-sweep.md).
 

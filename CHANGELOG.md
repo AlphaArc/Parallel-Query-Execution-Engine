@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### [Added]
+- **SQL front end** (Milestone 2): `--sql`, `--sql-file`, `--sql-format` and `--max-rows` run single-table `SELECT` queries on the generic engine, with SELECT-list expressions, `HAVING`, `ORDER BY` expressions, `BETWEEN` and `IN`.
+- `scripts/fuzz_duckdb.py`: random queries checked against DuckDB, also run in CI.
+
+### [Fixed]
+- Aggregates whose literals differ only after the sixth significant digit were merged into one and returned the same result.
+- `SUM`, `MIN`, `MAX` and `AVG` over zero rows return NULL instead of 0.
+- MinGW builds could crash on 32-byte AVX moves to a 16-byte aligned stack (GCC bug 54412); they now use unaligned moves.
+
+### [Added]
 - **Dynamic Multi-Architecture SIMD Vectorization**:
   - Expanded SIMD layer to dynamically support both x86/x64 **AVX2** (`__m256`) and ARM **NEON** (`float32x4_t`) architectures using `#ifdef` branching.
   - Developed cross-platform CMake detection for compiler SIMD flags using `CheckCXXCompilerFlag`.

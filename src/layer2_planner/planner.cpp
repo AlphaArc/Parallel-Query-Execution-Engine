@@ -59,7 +59,8 @@ namespace pqe::query {
                 p.output.push_back({key_name(key, bound), bound->type});
             }
 
-            std::vector<std::string> input_text;   // unbound text, for deduplication
+            struct Input { ExprPtr expr; LogicalType acc; };
+            std::vector<Input> inputs;   // unbound, for deduplication
             for (const auto& a : plan.aggregates) {
                 BoundAggregate ba;
                 ba.kind = a.kind;
@@ -74,15 +75,14 @@ namespace pqe::query {
                         throw BindError(std::string(agg_name(a.kind)) + " needs a numeric argument: " + a.name);
                     }
                     const LogicalType acc = is_floating(probe->type) ? LogicalType::FLOAT64 : LogicalType::INT64;
-                    const std::string text = a.arg->to_string() + "::" + std::string(type_name(acc));
                     int idx = -1;
-                    for (std::size_t i = 0; i < input_text.size(); ++i) {
-                        if (input_text[i] == text) idx = static_cast<int>(i);
+                    for (std::size_t i = 0; i < inputs.size(); ++i) {
+                        if (inputs[i].acc == acc && same_expr(*inputs[i].expr, *a.arg)) idx = static_cast<int>(i);
                     }
                     if (idx < 0) {
                         idx = static_cast<int>(p.agg_inputs.size());
                         p.agg_inputs.push_back(binder.bind(cast(E(a.arg), acc)));
-                        input_text.push_back(text);
+                        inputs.push_back({a.arg, acc});
                     }
                     ba.input = idx;
                     ba.input_type = acc;
@@ -104,17 +104,48 @@ namespace pqe::query {
             }
         }
 
+        p.stage = p.output;
+
+        // HAVING, the SELECT list and ORDER BY expressions see the aggregation
+        // output, or the table when there is no aggregation. They get their own
+        // binder: they run row by row after the scan, so the columns they use
+        // are not scanned.
+        std::vector<storage::ColumnInfo> stage_columns;
+        for (std::size_t i = 0; i < p.stage.size(); ++i) stage_columns.push_back({"#" + std::to_string(i), p.stage[i].type});
+        const storage::Schema stage_schema(std::move(stage_columns));
+        Binder post(plan.is_aggregate() ? stage_schema : schema);
+
+        if (plan.having) {
+            if (!plan.is_aggregate()) throw BindError("HAVING needs GROUP BY or an aggregate");
+            p.having = post.bind(plan.having);
+            if (p.having->type != LogicalType::BOOL) {
+                throw BindError("HAVING must be a BOOL expression, got " + std::string(type_name(p.having->type)));
+            }
+        }
+        if (!plan.projections.empty()) {
+            p.output.clear();
+            for (const auto& item : plan.projections) {
+                p.projections.push_back(post.bind(item.expr));
+                p.output.push_back({item.name, p.projections.back()->type});
+            }
+        }
+
         for (const auto& k : plan.order_by) {
+            if (k.expr) {
+                if (plan.projections.empty()) throw BindError("ORDER BY expressions need a SELECT list");
+                p.order_by.push_back({0, k.ascending, post.bind(k.expr)});
+                continue;
+            }
             std::optional<std::size_t> idx;
-            for (std::size_t i = 0; i < p.output.size(); ++i) {
-                if (iequals(p.output[i].name, k.column)) { idx = i; break; }
+            for (std::size_t i = 0; i < p.stage.size(); ++i) {
+                if (iequals(p.stage[i].name, k.column)) { idx = i; break; }
             }
             if (!idx) {
                 std::string names;
-                for (std::size_t i = 0; i < p.output.size(); ++i) names += (i ? ", " : "") + p.output[i].name;
+                for (std::size_t i = 0; i < p.stage.size(); ++i) names += (i ? ", " : "") + p.stage[i].name;
                 throw BindError("ORDER BY column '" + k.column + "' is not an output column (" + names + ")");
             }
-            p.order_by.push_back({*idx, k.ascending});
+            p.order_by.push_back({*idx, k.ascending, nullptr});
         }
         p.limit = plan.limit;
 
@@ -146,17 +177,24 @@ namespace pqe::query {
         }
         if (sink != SinkKind::ROW_IDS) {
             out += " [";
-            for (std::size_t i = 0; i < output.size(); ++i) out += (i ? ", " : "") + output[i].name;
+            for (std::size_t i = 0; i < stage.size(); ++i) out += (i ? ", " : "") + stage[i].name;
             out += "]";
         }
+        // "#i" below is column i of the aggregation output.
+        if (having) out += " -> Having " + having->to_string();
         if (!order_by.empty()) {
             out += " -> OrderBy[";
             for (std::size_t i = 0; i < order_by.size(); ++i) {
-                out += (i ? ", " : "") + output[order_by[i].column].name + (order_by[i].ascending ? "" : " DESC");
+                out += (i ? ", " : "") + (order_by[i].expr ? order_by[i].expr->to_string() : stage[order_by[i].column].name) + (order_by[i].ascending ? "" : " DESC");
             }
             out += "]";
         }
         if (limit) out += " -> Limit " + std::to_string(*limit);
+        if (!projections.empty()) {
+            out += " -> Project[";
+            for (std::size_t i = 0; i < projections.size(); ++i) out += (i ? ", " : "") + projections[i]->to_string();
+            out += "]";
+        }
         return out;
     }
 

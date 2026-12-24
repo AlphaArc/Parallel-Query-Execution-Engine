@@ -22,6 +22,7 @@
 #include "pqe/layer1_storage/schema.hpp"
 #include "pqe/layer2_planner/expression.hpp"
 
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -61,5 +62,10 @@ namespace pqe::query {
     // Slow and simple on purpose; tests compare the vectorized executor to it.
     // `table` may be null when the expression has no column references.
     [[nodiscard]] Value evaluate_row(const Expr& bound, const storage::ColumnarTable* table, row_id_t row);
+
+    // Same, with column i of the bound expression read from values[i]. Used for
+    // expressions over aggregate results, so NULL inputs follow SQL's
+    // three-valued logic.
+    [[nodiscard]] Value evaluate_values(const Expr& bound, std::span<const Value> values);
 
 } // namespace pqe::query

@@ -4,7 +4,7 @@
 //
 // M1 plans are a single pipeline:
 //     TableScan(columns used) -> Filter(predicate) -> Sink
-// followed by ORDER BY / LIMIT on the (small) result. The sink is one of:
+// followed by HAVING, ORDER BY, LIMIT and the SELECT list on the result. The sink is one of:
 //     ROW_IDS         no aggregates: emit matching row ids in table order
 //     UNGROUPED       aggregates without GROUP BY
 //     GROUPED         hash aggregation
@@ -13,7 +13,9 @@
 // Rules applied (no cost model):
 //   1. column pruning: the scan only reads columns some expression uses;
 //   2. COUNT(*) without a filter is a metadata lookup (can be disabled);
-//   3. identical aggregate inputs are evaluated once per vector.
+//   3. identical aggregate inputs are evaluated once per vector;
+//   4. late materialization: a SELECT list over table columns is evaluated
+//      only for the rows left after the filter, ORDER BY and LIMIT.
 
 #include "pqe/layer1_storage/schema.hpp"
 #include "pqe/layer2_planner/binder.hpp"
@@ -53,7 +55,11 @@ namespace pqe::query {
         std::vector<BoundAggregate> aggregates;
 
         std::vector<OutputColumn> output;    // group keys first, then aggregates
-        struct Order { std::size_t column; bool ascending; };
+        std::vector<OutputColumn> stage;     // aggregation output, before the SELECT list
+        ExprPtr having;                      // bound over `stage`, or null
+        std::vector<ExprPtr> projections;    // bound over `stage` or the table; empty = none
+        // Sort key: `expr` if set (bound like projections), else column of `stage`.
+        struct Order { std::size_t column; bool ascending; ExprPtr expr; };
         std::vector<Order> order_by;
         std::optional<std::size_t> limit;
 

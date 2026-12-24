@@ -57,7 +57,9 @@ namespace pqe::query {
 
     std::string LogicalPlan::to_string() const {
         std::string out = "SELECT ";
-        if (!is_aggregate()) {
+        if (!projections.empty()) {
+            for (std::size_t i = 0; i < projections.size(); ++i) out += (i ? ", " : "") + projections[i].expr->to_string();
+        } else if (!is_aggregate()) {
             out += "row_id";
         } else {
             bool first = true;
@@ -76,10 +78,11 @@ namespace pqe::query {
             out += " GROUP BY ";
             for (std::size_t i = 0; i < group_by.size(); ++i) out += (i ? ", " : "") + group_by[i]->to_string();
         }
+        if (having) out += " HAVING " + having->to_string();
         if (!order_by.empty()) {
             out += " ORDER BY ";
             for (std::size_t i = 0; i < order_by.size(); ++i) {
-                out += (i ? ", " : "") + order_by[i].column + (order_by[i].ascending ? "" : " DESC");
+                out += (i ? ", " : "") + (order_by[i].expr ? order_by[i].expr->to_string() : order_by[i].column) + (order_by[i].ascending ? "" : " DESC");
             }
         }
         if (limit) out += " LIMIT " + std::to_string(*limit);

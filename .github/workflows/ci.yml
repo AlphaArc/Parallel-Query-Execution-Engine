@@ -34,7 +34,7 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel
 
-      - name: Tests (operators vs sequential reference, query layer)
+      - name: Tests (operators vs sequential reference, query layer, SQL)
         run: ctest --test-dir build -C Release --output-on-failure
 
       - name: Engine smoke run on sample data
@@ -43,6 +43,22 @@ jobs:
           exe=$(find build/bin -name 'pqe_engine*' -type f | head -n 1)
           "$exe" --data data/sample/sales_250k.csv --threads 2 --repeat 1 --inspect 0
           "$exe" --data data/sample/sales_250k.csv --threads 2 --repeat 1 --inspect 0 --engine both --explain
+
+  duckdb-fuzz:
+    name: Random SQL queries vs DuckDB
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install duckdb==1.5.5
+      - name: Build
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake --build build --parallel
+      # Fixed seed: a failure is caused by the change being tested.
+      - run: python scripts/fuzz_duckdb.py --queries 2000 --seed 1
 
   python-scripts:
     name: Benchmark scripts compile on Python 3.10
