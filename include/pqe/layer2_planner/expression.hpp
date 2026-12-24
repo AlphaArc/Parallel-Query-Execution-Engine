@@ -27,20 +27,24 @@ namespace pqe::query {
     // values in `f` (a FLOAT32 value is stored as the double of that float).
     struct Value {
         LogicalType type{LogicalType::INT64};
+        // SQL NULL. Table columns never hold NULLs; the only source is an
+        // aggregate over zero rows (SUM, MIN, MAX, AVG). The payload is then 0.
+        bool null{false};
         std::int64_t i{0};
         double f{0.0};
 
-        static Value int32(std::int32_t v) { return {LogicalType::INT32, v, 0.0}; }
-        static Value int64(std::int64_t v) { return {LogicalType::INT64, v, 0.0}; }
-        static Value float32(float v) { return {LogicalType::FLOAT32, 0, static_cast<double>(v)}; }
-        static Value float64(double v) { return {LogicalType::FLOAT64, 0, v}; }
-        static Value boolean(bool v) { return {LogicalType::BOOL, v ? 1 : 0, 0.0}; }
+        static Value null_of(LogicalType t) { return {t, true, 0, 0.0}; }
+        static Value int32(std::int32_t v) { return {LogicalType::INT32, false, v, 0.0}; }
+        static Value int64(std::int64_t v) { return {LogicalType::INT64, false, v, 0.0}; }
+        static Value float32(float v) { return {LogicalType::FLOAT32, false, 0, static_cast<double>(v)}; }
+        static Value float64(double v) { return {LogicalType::FLOAT64, false, 0, v}; }
+        static Value boolean(bool v) { return {LogicalType::BOOL, false, v ? 1 : 0, 0.0}; }
 
         [[nodiscard]] double as_double() const noexcept {
             return is_floating(type) ? f : static_cast<double>(i);
         }
         [[nodiscard]] bool operator==(const Value& o) const noexcept {
-            return type == o.type && i == o.i && (f == o.f || (f != f && o.f != o.f));
+            return type == o.type && null == o.null && i == o.i && (f == o.f || (f != f && o.f != o.f));
         }
         [[nodiscard]] std::string to_string() const;
     };
@@ -68,6 +72,11 @@ namespace pqe::query {
 
         [[nodiscard]] std::string to_string() const;
     };
+
+    // Structural equality of two unbound expressions (column names compare
+    // case-insensitively, literals by exact type and value). to_string() is for
+    // display only: it rounds literals, so it must not be used as an identity.
+    [[nodiscard]] bool same_expr(const Expr& a, const Expr& b) noexcept;
 
     // Value-semantic handle used to build expressions with operators.
     class E {

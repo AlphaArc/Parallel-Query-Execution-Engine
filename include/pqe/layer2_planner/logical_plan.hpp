@@ -51,10 +51,16 @@ namespace pqe::query {
     struct OrderKey {
         std::string column;
         bool ascending{true};
+        ExprPtr expr{};         // if set, used instead of `column` (see LogicalPlan::projections)
     };
 
     [[nodiscard]] inline OrderKey asc(std::string column) { return {std::move(column), true}; }
     [[nodiscard]] inline OrderKey desc(std::string column) { return {std::move(column), false}; }
+
+    struct Projection {
+        ExprPtr expr;
+        std::string name;
+    };
 
     struct LogicalPlan {
         ExprPtr filter;                     // null = no filter
@@ -63,9 +69,20 @@ namespace pqe::query {
         std::vector<OrderKey> order_by;
         std::optional<std::size_t> limit;
 
+        // SELECT list and HAVING, produced by the SQL front end. When
+        // projections is empty the output is the group keys followed by the
+        // aggregates (or the row ids). In an aggregate query these expressions,
+        // and OrderKey::expr, refer to that output by position: stage_ref(0) is
+        // the first group key. Otherwise they refer to table columns by name.
+        ExprPtr having;                     // aggregate queries only
+        std::vector<Projection> projections;
+
         [[nodiscard]] bool is_aggregate() const noexcept { return !group_by.empty() || !aggregates.empty(); }
         [[nodiscard]] std::string to_string() const;
     };
+
+    // Column i of the aggregation output: group keys first, then aggregates.
+    [[nodiscard]] inline E stage_ref(std::size_t i) { return col("#" + std::to_string(i)); }
 
     class QueryBuilder {
     public:

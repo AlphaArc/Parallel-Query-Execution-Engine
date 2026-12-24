@@ -70,6 +70,16 @@ else()
         list(APPEND PQE_WARNING_FLAGS -mstackrealign)
     endif()
 
+    # GCC on Windows spills 32-byte AVX values to the stack with aligned moves,
+    # but Win64 only guarantees 16-byte stack alignment, so such code crashes
+    # (GCC bug 54412). Have the assembler emit unaligned moves instead.
+    if(MINGW)
+        check_cxx_compiler_flag("-Wa,-muse-unaligned-vector-move" COMPILER_SUPPORTS_UNALIGNED_VECTOR_MOVE)
+        if(COMPILER_SUPPORTS_UNALIGNED_VECTOR_MOVE)
+            list(APPEND PQE_WARNING_FLAGS -Wa,-muse-unaligned-vector-move)
+        endif()
+    endif()
+
     if(USE_SANITIZERS)
         list(APPEND PQE_WARNING_FLAGS -fsanitize=address -fsanitize=undefined -fno-omit-frame-pointer -D_GLIBCXX_DEBUG -D_GLIBCXX_DEBUG_PEDANTIC)
         set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fsanitize=address -fsanitize=undefined")
@@ -114,6 +124,7 @@ add_library(pqe_core STATIC
     src/layer3_execution/pipeline/expression_executor.cpp
     src/layer2_planner/logical_plan.cpp
     src/layer2_planner/planner.cpp
+    src/layer2_planner/sql_parser.cpp
     src/layer3_execution/pipeline/executor.cpp
 )
 
@@ -171,4 +182,12 @@ if(BUILD_TESTING)
         target_link_libraries(query_layer_test PRIVATE OpenMP::OpenMP_CXX)
     endif()
     add_test(NAME query_layer COMMAND query_layer_test)
+
+    add_executable(sql_test tests/sql_test.cpp)
+    target_compile_options(sql_test PRIVATE ${PQE_WARNING_FLAGS})
+    target_link_libraries(sql_test PRIVATE pqe_core pqe_storage)
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(sql_test PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+    add_test(NAME sql COMMAND sql_test)
 endif()
