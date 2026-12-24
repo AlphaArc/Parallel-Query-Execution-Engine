@@ -1,6 +1,6 @@
 # Design: Expression and Query Plan Layer (Layer 2)
 
-Status: **Milestone 1 implemented** (M1a-M1e) · Branch: `feature/query-layer` (based on `fix/code-review-2026-12`)
+Status: **Milestones 1 and 2 implemented** (M1a-M1e, M2)
 
 Changes from the draft, made during implementation:
 - The `--fast-paths` switch was dropped: `--engine fused|generic|both` already
@@ -11,6 +11,18 @@ Changes from the draft, made during implementation:
   slower) plus the direct-array path for single keys in [0, 4096),
   switchable with `--no-dense-groups`.
 - First results: [`docs/results/2026-12-23-vector-size-sweep.md`](../results/2026-12-23-vector-size-sweep.md).
+
+Changes made in Milestone 2 (SQL):
+- `LogicalPlan` gained a SELECT list, HAVING and ORDER BY expressions. They run
+  row by row on the finished result, after HAVING, ORDER BY and LIMIT, so a
+  plain `SELECT` reads its columns only for the rows it returns.
+- The parser replaces aggregates and GROUP BY expressions with references to
+  the aggregation output by position (`#0`, `#1`, ... in `--explain`).
+- `Value` can be NULL. The only source is an aggregate over zero rows, which
+  M1 reported as 0.
+- Aggregate inputs are deduplicated by structure. M1 compared their printed
+  text, which rounds literals, so `SUM(x * 1.0000001)` and
+  `SUM(x * 1.0000002)` returned the same number.
 
 ## 1. Why
 
